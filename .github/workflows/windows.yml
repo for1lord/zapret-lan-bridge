@@ -1,0 +1,91 @@
+name: Windows checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: bridge-rs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the Rust toolchain
+        run: rustup update stable
+      - name: Unit tests
+        run: cargo test --locked --lib --bins
+      - name: Build Windows x64 executable
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Test startup with an occupied port, then start and stop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Reserve-Port {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            return $listener
+          }
+          $dir = Join-Path $env:RUNNER_TEMP ('bridge-smoke-' + [guid]::NewGuid())
+          New-Item -ItemType Directory (Join-Path $dir 'lists') -Force | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' $dir
+          $exe = Join-Path $dir 'ZapretTVBridge.exe'
+          $http = Reserve-Port
+          $socks = Reserve-Port
+          $tg = Reserve-Port
+          $httpPort = $http.LocalEndpoint.Port
+          $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$httpPort"
+          $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($socks.LocalEndpoint.Port)"
+          $env:BRIDGE_TG_ADDR = "127.0.0.1:$($tg.LocalEndpoint.Port)"
+          $env:BRIDGE_TG_ENGINE = 'builtin'
+          $tg.Stop()
+          $http.Stop()
+          try {
+            & $exe --start
+            if ($LASTEXITCODE -eq 0) { throw 'Start succeeded with SOCKS5 port occupied' }
+            if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Failed startup left a PID file' }
+            $probe = [System.Net.Sockets.TcpClient]::new()
+            try { $probe.Connect('127.0.0.1', $socks.LocalEndpoint.Port) } finally { $probe.Dispose() }
+            $socks.Stop()
+            & $exe --start
+            if ($LASTEXITCODE -ne 0) { throw 'Start did not report readiness' }
+            $response = Invoke-WebRequest "http://127.0.0.1:$httpPort/health" -TimeoutSec 5
+            if ($response.StatusCode -ne 200) { throw 'Health endpoint did not respond' }
+            & $exe --stop
+            if ($LASTEXITCODE -ne 0) { throw 'Stop failed' }
+            if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Stop left a PID file' }
+          } finally {
+            $socks.Stop()
+            & $exe --stop
+            $log = Join-Path $dir 'tv_proxy.log'
+            if (Test-Path $log) { Get-Content $log }
+            Remove-Item -Recurse -Force $dir
+          }
+      - name: Package Windows distribution
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $base = Join-Path $env:RUNNER_TEMP 'zapret-lan-bridge-v1.24.zip'
+          gh release download v1.24 --repo $env:GITHUB_REPOSITORY --pattern 'zapret-lan-bridge-v1.24.zip' --output $base
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to download the base distribution' }
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+\.\d+)(?:\.0)?"') { throw 'Cannot read release version' }
+          ../scripts/package-windows.ps1 -BaseZip $base `
+            -BridgeExe 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' `
+            -OutputZip "../dist/zapret-lan-bridge-v$($Matches[1]).zip"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: zapret-lan-bridge-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
