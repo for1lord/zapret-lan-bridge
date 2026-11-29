@@ -89,3 +89,36 @@ jobs:
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
+
+  attach-to-draft:
+    needs: windows
+    if: github.event_name == 'push'
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zapret-lan-bridge-windows-x64
+          path: release
+      - name: Attach verified assets to the draft for this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $zips = @(Get-ChildItem -LiteralPath release -File -Filter '*.zip')
+          if ($zips.Count -ne 1 -or $zips[0].BaseName -notmatch '^zapret-lan-bridge-(v\d+\.\d+)$') {
+            throw 'Unexpected release ZIP name'
+          }
+          $tag = $Matches[1]
+          $release = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,targetCommitish 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host 'No release draft to populate'; exit 0 }
+          $draft = $release | ConvertFrom-Json
+          if (!$draft.isDraft -or $draft.targetCommitish -ne $env:GITHUB_SHA) {
+            Write-Host 'The release is published or targets a different commit; no assets were changed'
+            exit 0
+          }
+          $zip = $zips[0].FullName
+          gh release upload $tag $zip "$zip.sha256" --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Could not attach files to the release draft' }
