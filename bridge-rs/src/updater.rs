@@ -416,7 +416,7 @@ fn extract_zip_to_dir(zip_path: &Path, stage_dir: &Path) -> Result<PathBuf, Stri
         .map_err(|e| format!("Cannot create staging directory: {e}"))?;
 
     let ps_cmd = format!(
-        "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
          [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
         zip_path.to_string_lossy().replace('\'', "''"),
         stage_dir.to_string_lossy().replace('\'', "''")
@@ -527,15 +527,20 @@ pub fn build_update_batch_script(
     was_running: bool,
     version_label: &str,
 ) -> String {
-    let stage_s = stage_root.to_string_lossy().trim_end_matches('\\').to_string();
-    let target_s = target_dir.to_string_lossy().trim_end_matches('\\').to_string();
-    let zip_s = zip_path.to_string_lossy().to_string();
-    let stage_base_s = stage_base.to_string_lossy().to_string();
+    let batch_path = |path: &Path| {
+        path.to_string_lossy()
+            .trim_end_matches('\\')
+            .replace('%', "%%")
+    };
+    let stage_s = batch_path(stage_root);
+    let target_s = batch_path(target_dir);
+    let zip_s = batch_path(zip_path);
+    let stage_base_s = batch_path(stage_base);
 
     let startup_line = if had_startup {
         format!(
             "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
-             \"%NEW_EXE%\" --startup-enable >nul 2>&1\r\n"
+             \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
         )
     } else {
         String::new()
@@ -543,10 +548,9 @@ pub fn build_update_batch_script(
 
     let strategy_line = if let Some(strat) = strategy.filter(|s| !s.trim().is_empty()) {
         format!(
-            "echo [*] Обновление пути службы Zapret [{}]...\r\n\
-             \"%NEW_EXE%\" --install-strategy \"{}\" >nul 2>&1\r\n",
-            strat,
-            strat.replace('"', "")
+            "echo [*] Обновление пути службы Zapret...\r\n\
+             \"%NEW_EXE%\" --install-strategy \"{}\" || goto :update_failed\r\n",
+            strat.replace('"', "").replace('%', "%%")
         )
     } else {
         String::new()
@@ -554,7 +558,8 @@ pub fn build_update_batch_script(
 
     let start_line = if was_running {
         "echo [*] Запуск обновлённого шлюза...\r\n\
-         \"%NEW_EXE%\" --start >nul 2>&1\r\n"
+         \"%NEW_EXE%\" --firewall || goto :update_failed\r\n\
+         \"%NEW_EXE%\" --start || goto :update_failed\r\n"
             .to_string()
     } else {
         String::new()
@@ -562,6 +567,7 @@ pub fn build_update_batch_script(
 
     format!(
         "@echo off\r\n\
+         setlocal DisableDelayedExpansion\r\n\
          chcp 65001 >nul 2>&1\r\n\
          title ОБНОВЛЕНИЕ ZAPRET TV ^& MOBILE BRIDGE {version_label}\r\n\
          echo.\r\n\
@@ -571,34 +577,13 @@ pub fn build_update_batch_script(
          echo [*] Ожидание завершения текущего процесса...\r\n\
          timeout /t 2 /nobreak >nul\r\n\
          echo [*] Корректная остановка службы Zapret и шлюза...\r\n\
-         sc stop zapret >nul 2>&1\r\n\
-         set /a _w=0\r\n\
-         :wait_zapret\r\n\
-         sc query zapret 2>nul | findstr /i \"STOPPED\" >nul && goto :zapret_stopped\r\n\
-         set /a _w+=1\r\n\
-         if %_w% GEQ 12 goto :zapret_stopped\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         goto :wait_zapret\r\n\
-         :zapret_stopped\r\n\
-         tasklist /FI \"IMAGENAME eq winws.exe\" 2>nul | findstr /i \"winws.exe\" >nul && taskkill /F /IM winws.exe >nul 2>&1\r\n\
-         sc stop WinDivert >nul 2>&1\r\n\
-         sc delete WinDivert >nul 2>&1\r\n\
-         sc stop WinDivert14 >nul 2>&1\r\n\
-         sc delete WinDivert14 >nul 2>&1\r\n\
-         taskkill /F /IM ZapretTVBridge.exe >nul 2>&1\r\n\
-         taskkill /F /IM tgwsproxy.exe >nul 2>&1\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         echo [*] Удаление старых задач Планировщика заданий и автозагрузки...\r\n\
-         schtasks /delete /tn \"Zapret_TV_Bridge\" /f >nul 2>&1\r\n\
-         schtasks /delete /tn \"ZapretTVBridge\" /f >nul 2>&1\r\n\
-         powershell -NoProfile -Command \"Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {{ $_.TaskName -match 'Zapret.*Bridge|ZapretTVBridge' }} | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
-         reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"ZapretTVBridge\" /f >nul 2>&1\r\n\
-         reg delete \"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"ZapretTVBridge\" /f >nul 2>&1\r\n\
-         del /f /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Zapret_TV_Bridge.lnk\" >nul 2>&1\r\n\
-         del /f /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Zapret_TV_Bridge.vbs\" >nul 2>&1\r\n\
-         del /f /q \"%LOCALAPPDATA%\\ZapretTVBridge\\bridge_autostart.vbs\" >nul 2>&1\r\n\
-         echo [*] Копирование файлов новой версии в {target_s}...\r\n\
-         xcopy \"{stage_s}\\*\" \"{target_s}\\\" /E /Y /I /Q >nul 2>&1\r\n\
+         set \"OLD_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
+         if not exist \"%OLD_EXE%\" set \"OLD_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
+         \"%OLD_EXE%\" --startup-disable || goto :update_failed\r\n\
+         \"%OLD_EXE%\" --stop-service || goto :update_failed\r\n\
+         \"%OLD_EXE%\" --stop || goto :update_failed\r\n\
+         echo [*] Копирование файлов новой версии...\r\n\
+         xcopy \"{stage_s}\\*\" \"{target_s}\" /E /Y /I /Q || goto :update_failed\r\n\
          set \"NEW_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%NEW_EXE%\" set \"NEW_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
          {strategy_line}\
@@ -609,36 +594,32 @@ pub fn build_update_batch_script(
          echo.\r\n\
          echo [+] Программа успешно обновлена до версии {version_label}!\r\n\
          timeout /t 3 >nul\r\n\
-         del /f /q \"%~f0\" >nul 2>&1\r\n"
+         del /f /q \"%~f0\" >nul 2>&1\r\n\
+         exit /b 0\r\n\
+         :update_failed\r\n\
+         echo [!] Обновление не завершено. Проверьте ошибки выше. Архив и распакованные файлы сохранены.\r\n\
+         pause\r\n\
+         exit /b 1\r\n"
     )
-}
-
-/// Checks if a matching Zapret Bridge scheduled task exists even if Startup folder/registry checks differ.
-fn has_bridge_scheduled_task() -> bool {
-    let direct = Command::new("schtasks")
-        .args(["/query", "/tn", "Zapret_TV_Bridge"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if direct {
-        return true;
-    }
-    Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "if (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Zapret.*Bridge|ZapretTVBridge' }) { exit 0 } else { exit 1 }",
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Performs interactive or CLI self-update to `release`, replacing legacy scheduled tasks cleanly.
 pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Самообновление доступно только в Windows".into());
+    }
+    if !release
+        .version
+        .bytes()
+        .all(|c| c.is_ascii_digit() || c == b'.')
+        || parse_version_tuple(&release.version).is_none()
+    {
+        return Err("Самообновление ожидает стабильный релиз с числовой версией".into());
+    }
     let temp_dir = std::env::temp_dir();
-    let zip_path = temp_dir.join(format!("ztb_update_{}.zip", release.version));
-    let stage_base = temp_dir.join(format!("ztb_stage_{}", release.version));
+    let run_id = format!("{}_{}", release.version, std::process::id());
+    let zip_path = temp_dir.join(format!("ztb_update_{run_id}.zip"));
+    let stage_base = temp_dir.join(format!("ztb_stage_{run_id}"));
 
     println!(
         "[*] Скачивание {} ({:.2} МБ)...",
@@ -646,6 +627,12 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         release.asset_size as f64 / (1024.0 * 1024.0)
     );
     let bytes = download_release_zip(&release.download_url, &zip_path)?;
+    if release.asset_size != 0 && bytes != release.asset_size {
+        return Err(format!(
+            "Размер ZIP не совпадает с релизом: ожидалось {}, получено {bytes}",
+            release.asset_size
+        ));
+    }
     println!(
         "[+] Архив загружен ({:.2} МБ). Распаковка...",
         bytes as f64 / (1024.0 * 1024.0)
@@ -654,7 +641,7 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
     let stage_root = extract_zip_to_dir(&zip_path, &stage_base)?;
     preserve_user_state_in_stage(base_dir, &stage_root);
 
-    let had_startup = crate::menu::is_startup_enabled() || has_bridge_scheduled_task();
+    let had_startup = crate::menu::is_startup_enabled();
     let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
     let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
     let strategy_to_apply = if !active_strategy.is_empty() {
@@ -673,10 +660,10 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         had_startup,
         strategy_to_apply.as_deref(),
         bridge_running || zapret_running,
-        &release.tag_name,
+        &format!("v{}", release.version),
     );
 
-    let script_path = temp_dir.join("ztb_apply_update.cmd");
+    let script_path = temp_dir.join(format!("ztb_apply_update_{run_id}.cmd"));
     std::fs::write(&script_path, cmd_content.as_bytes())
         .map_err(|e| format!("Failed to write updater script: {e}"))?;
 
@@ -768,16 +755,16 @@ mod tests {
             true,
             "v1.20",
         );
-        assert!(script.contains("sc stop zapret"));
-        assert!(script.contains("sc stop WinDivert"));
-        assert!(script.contains("sc delete WinDivert"));
-        assert!(script.contains("schtasks /delete /tn \"Zapret_TV_Bridge\" /f"));
-        assert!(script.contains("Unregister-ScheduledTask"));
-        assert!(script.contains("--install-strategy \"general (ALT12)\""));
-        assert!(script.contains("--startup-enable"));
-        assert!(script.contains("--start"));
-        // Graceful sc stop must appear before fallback winws taskkill
-        assert!(script.find("sc stop zapret").unwrap() < script.find("taskkill /F /IM winws.exe").unwrap());
+        assert!(script.contains("--stop-service || goto :update_failed"));
+        assert!(script.contains("--stop || goto :update_failed"));
+        assert!(script.contains("--startup-disable || goto :update_failed"));
+        assert!(!script.contains("taskkill"));
+        assert!(script.contains("--install-strategy \"general (ALT12)\" || goto :update_failed"));
+        assert!(script.contains("--startup-enable || goto :update_failed"));
+        assert!(script.contains("--start || goto :update_failed"));
+        assert!(script.contains("/E /Y /I /Q || goto :update_failed"));
+        assert!(script.contains(":update_failed\r\n"));
+        assert!(script.find("--stop-service").unwrap() < script.find("xcopy").unwrap());
     }
 
     #[test]

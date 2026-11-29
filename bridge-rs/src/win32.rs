@@ -136,6 +136,101 @@ pub fn find_running_exes<'a>(candidates: &[&'a str]) -> Vec<&'a str> {
     }
 }
 
+/// A PID is only a hint: validate the full executable path and act on the same
+/// process handle so an exited process cannot be replaced between the check and kill.
+#[cfg(windows)]
+fn with_owned_process(pid: u32, candidates: &[std::path::PathBuf], terminate: bool) -> bool {
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            handle: isize,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const QUERY_LIMITED: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const TERMINATE: u32 = 0x0001;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+
+    let access = QUERY_LIMITED | SYNCHRONIZE | if terminate { TERMINATE } else { 0 };
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle == 0 {
+        return false;
+    }
+    let mut name = vec![0u16; 32_768];
+    let mut size = name.len() as u32;
+    let ok = (|| {
+        if unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) } == 0 {
+            return false;
+        }
+        let image = std::ffi::OsString::from_wide(&name[..size as usize]);
+        if !same_image(std::path::Path::new(&image), candidates) {
+            return false;
+        }
+        if !terminate {
+            return unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+        }
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            return true;
+        }
+        (unsafe { TerminateProcess(handle, 1) } != 0
+            && unsafe { WaitForSingleObject(handle, 3_000) } == WAIT_OBJECT_0)
+            || unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0
+    })();
+    unsafe { CloseHandle(handle) };
+    ok
+}
+
+fn same_image(image: &std::path::Path, candidates: &[std::path::PathBuf]) -> bool {
+    let Ok(image) = image.canonicalize() else {
+        return false;
+    };
+    candidates
+        .iter()
+        .any(|path| path.canonicalize().is_ok_and(|path| path == image))
+}
+
+pub fn process_matches(pid: u32, candidates: &[std::path::PathBuf]) -> bool {
+    if pid == 0 || candidates.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        with_owned_process(pid, candidates, false)
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux development/test builds; the production service manager is Windows-only.
+        same_image(
+            std::path::Path::new(&format!("/proc/{pid}/exe")),
+            candidates,
+        )
+    }
+}
+
+pub fn kill_owned_process(pid: u32, candidates: &[std::path::PathBuf]) -> bool {
+    if pid == 0 || pid == std::process::id() || candidates.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        with_owned_process(pid, candidates, true)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Terminates a single process by PID via `TerminateProcess`.
 pub fn kill_pid(pid: u32) -> bool {
     if pid == 0 {
@@ -434,42 +529,166 @@ extern "system" {
         dwDesiredAccess: u32,
     ) -> isize;
     fn OpenServiceW(hSCManager: isize, lpServiceName: *const u16, dwDesiredAccess: u32) -> isize;
+    fn CreateServiceW(
+        scm: isize,
+        name: *const u16,
+        display_name: *const u16,
+        access: u32,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        command_line: *const u16,
+        load_order_group: *const u16,
+        tag: *mut u32,
+        dependencies: *const u16,
+        account: *const u16,
+        password: *const u16,
+    ) -> isize;
+    fn ChangeServiceConfigW(
+        service: isize,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        command_line: *const u16,
+        load_order_group: *const u16,
+        tag: *mut u32,
+        dependencies: *const u16,
+        account: *const u16,
+        password: *const u16,
+        display_name: *const u16,
+    ) -> i32;
     fn StartServiceW(
         hService: isize,
         dwNumServiceArgs: u32,
         lpServiceArgVectors: *const *const u16,
     ) -> i32;
-    fn ControlService(
-        hService: isize,
-        dwControl: u32,
-        lpServiceStatus: *mut ServiceStatus,
-    ) -> i32;
+    fn ControlService(hService: isize, dwControl: u32, lpServiceStatus: *mut ServiceStatus) -> i32;
+    fn QueryServiceStatus(hService: isize, status: *mut ServiceStatus) -> i32;
     fn DeleteService(hService: isize) -> i32;
     fn CloseServiceHandle(hSCObject: isize) -> i32;
 }
 
 #[cfg(windows)]
-fn with_service<F, R>(name: &str, access: u32, f: F) -> Option<R>
+fn with_service<F, R>(name: &str, access: u32, f: F) -> Result<R, i32>
 where
     F: FnOnce(isize) -> R,
 {
     const SC_MANAGER_CONNECT: u32 = 0x0001;
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
     if scm == 0 {
-        return None;
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
     }
     let name_w = to_wide(name);
     let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), access) };
     if svc == 0 {
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
         unsafe { CloseServiceHandle(scm) };
-        return None;
+        return Err(error);
     }
     let out = f(svc);
     unsafe {
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
     }
-    Some(out)
+    Ok(out)
+}
+
+/// Returns the SCM state, distinguishing a missing service from a query error.
+pub fn service_state(name: &str) -> Result<Option<u32>, i32> {
+    #[cfg(windows)]
+    {
+        const SERVICE_QUERY_STATUS: u32 = 0x0004;
+        const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+        match with_service(name, SERVICE_QUERY_STATUS, |svc| {
+            let mut state = ServiceStatus::default();
+            if unsafe { QueryServiceStatus(svc, &mut state) } != 0 {
+                Ok(Some(state.dw_current_state))
+            } else {
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1))
+            }
+        }) {
+            Ok(state) => state,
+            Err(ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = name;
+        Ok(None)
+    }
+}
+
+/// Creates/updates Zapret via the SCM API, which sees the new image path immediately.
+pub fn configure_zapret_service(command_line: &str) -> bool {
+    #[cfg(windows)]
+    {
+        const CHANGE_CONFIG: u32 = 0x0002;
+        const OWN_PROCESS: u32 = 0x10;
+        const AUTO_START: u32 = 2;
+        const ERROR_NORMAL: u32 = 1;
+        let name = to_wide("zapret");
+        let line = to_wide(command_line);
+        let deps = to_wide("BFE\0Tcpip\0"); // SCM MULTI_SZ, including the final double NUL.
+        let null = std::ptr::null();
+        let null_mut = std::ptr::null_mut();
+        match with_service("zapret", CHANGE_CONFIG, |svc| {
+            (unsafe {
+                ChangeServiceConfigW(
+                    svc,
+                    OWN_PROCESS,
+                    AUTO_START,
+                    ERROR_NORMAL,
+                    line.as_ptr(),
+                    null,
+                    null_mut,
+                    deps.as_ptr(),
+                    null,
+                    null,
+                    name.as_ptr(),
+                )
+            }) != 0
+        }) {
+            Ok(ok) => ok,
+            Err(1060) => {
+                const SCM_CREATE_SERVICE: u32 = 0x0002;
+                let scm = unsafe { OpenSCManagerW(null, null, SCM_CREATE_SERVICE) };
+                if scm == 0 {
+                    return false;
+                }
+                let svc = unsafe {
+                    CreateServiceW(
+                        scm,
+                        name.as_ptr(),
+                        name.as_ptr(),
+                        CHANGE_CONFIG,
+                        OWN_PROCESS,
+                        AUTO_START,
+                        ERROR_NORMAL,
+                        line.as_ptr(),
+                        null,
+                        null_mut,
+                        deps.as_ptr(),
+                        null,
+                        null,
+                    )
+                };
+                unsafe {
+                    if svc != 0 {
+                        CloseServiceHandle(svc);
+                    }
+                    CloseServiceHandle(scm);
+                }
+                svc != 0
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command_line;
+        false
+    }
 }
 
 /// Starts an installed Windows service (`true` if started or already running).
@@ -532,6 +751,22 @@ pub fn service_delete(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn ownership_requires_matching_full_executable_path() {
+        let pid = std::process::id();
+        let exe = std::env::current_exe().unwrap();
+        let foreign_exe = exe
+            .parent()
+            .unwrap()
+            .join("different-installation")
+            .join(exe.file_name().unwrap());
+        assert!(process_matches(pid, &[exe.clone()]));
+        assert!(!process_matches(pid, &[foreign_exe]));
+        assert!(!process_matches(0, &[exe.clone()]));
+        assert!(!kill_owned_process(pid, &[exe]));
+    }
 
     #[test]
     fn test_process_entry_layout_and_live_snapshot() {

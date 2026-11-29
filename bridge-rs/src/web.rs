@@ -8,10 +8,10 @@ use std::time::Instant;
 use axum::{
     body::{to_bytes, Body},
     extract::{Request, State},
-    http::StatusCode,
+    http::{header::HOST, uri::Authority, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -614,10 +614,45 @@ async fn rules_list_handler(State(state): State<Arc<WebState>>) -> Response {
     Json(RulesListResponse { target, exclude }).into_response()
 }
 
+#[derive(Clone, Copy)]
+struct WebPeer(std::net::SocketAddr);
+
+fn loopback_host(headers: &HeaderMap) -> bool {
+    headers
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok())
+        .is_some_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
 async fn rules_add_handler(
     State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
     Json(payload): Json<AddRuleRequest>,
 ) -> Response {
+    // The peer comes from the accepted socket, not from forwarded headers.
+    if !peer.is_some_and(|Extension(WebPeer(addr))| addr.ip().is_loopback())
+        || !loopback_host(&headers)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(AddRuleResponse {
+                ok: false,
+                domain: String::new(),
+                mode: payload.mode,
+                message: "Изменение правил доступно только на ПК со шлюзом через 127.0.0.1.".into(),
+            }),
+        )
+            .into_response();
+    }
     let Some(ref router) = state.router else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -723,6 +758,9 @@ pub async fn handle_local_request(
     };
 
     let mut req_builder = axum::http::Request::builder().method(method).uri(clean_uri);
+    if let Ok(peer) = client.peer_addr() {
+        req_builder = req_builder.extension(WebPeer(peer));
+    }
 
     for h in headers.iter() {
         if let Ok(name) = axum::http::header::HeaderName::from_bytes(h.name.as_bytes()) {
@@ -1566,6 +1604,7 @@ document.addEventListener('DOMContentLoaded', () => {{
     <!-- Section 6: Custom Domain Rules -->
     <div class="section">
       <div class="section-title">6. Пользовательские правила доменов</div>
+      <p class="info-text">Для изменения правил откройте <code>http://127.0.0.1:{proxy_port}/</code> на ПК со шлюзом.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
         <input id="rule-domain-input" type="text" placeholder="example.com" style="flex:1;min-width:180px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg);color:var(--text);">
         <button class="copy-btn" onclick="addUserRule('target')">+ Ускорить</button>
@@ -1777,12 +1816,30 @@ mod tests {
         let config = WebConfig::default_with_port(8080);
         let app = create_web_router_with_router(metrics, config, Some(Arc::clone(&smart_router)));
 
-        let post_req = Request::builder()
-            .method("POST")
-            .uri("/api/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"domain":"custom-test.org","mode":"target"}"#))
-            .unwrap();
+        let make_post = |peer: &str, host: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/rules")
+                .header("host", host)
+                .header("x-forwarded-for", "127.0.0.1")
+                .header("content-type", "application/json")
+                .extension(WebPeer(peer.parse().unwrap()))
+                .body(Body::from(
+                    r#"{"domain":"custom-test.org","mode":"target"}"#,
+                ))
+                .unwrap()
+        };
+        for req in [
+            make_post("192.168.1.7:12345", "localhost:8080"),
+            make_post("127.0.0.1:12345", "example.test:8080"),
+        ] {
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(!smart_router.should_route("sub.custom-test.org").0);
+        let post_req = make_post("127.0.0.1:12345", "127.0.0.1:8080");
         let post_resp = app.clone().oneshot(post_req).await.unwrap();
         assert_eq!(post_resp.status(), StatusCode::OK);
         assert!(smart_router.should_route("sub.custom-test.org").0);

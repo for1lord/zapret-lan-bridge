@@ -28,25 +28,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--start") {
-        menu::cmd_start(&base_dir);
-        return Ok(());
+        return command_result(menu::cmd_start(&base_dir));
     }
     if args.iter().any(|a| a == "--stop") {
-        menu::cmd_stop(&base_dir);
-        return Ok(());
+        return command_result(menu::cmd_stop(&base_dir));
     }
     if args.iter().any(|a| a == "--restart") {
-        menu::cmd_restart(&base_dir);
-        return Ok(());
+        return command_result(menu::cmd_restart(&base_dir));
     }
     if args.iter().any(|a| a == "--test") {
         menu::cmd_test();
         return Ok(());
     }
     if args.iter().any(|a| a == "--firewall") {
-        menu::ensure_admin(&args);
-        menu::cmd_firewall();
-        return Ok(());
+        return command_result(menu::cmd_firewall());
     }
     if args.iter().any(|a| a == "--fix-proxy") {
         menu::cmd_fix_proxy();
@@ -63,41 +58,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .any(|a| a == "--parse-rules" || a == "--sync-rules")
     {
-        menu::ensure_admin(&args);
-        menu::cmd_sync_rules(&base_dir);
-        return Ok(());
+        return command_result(menu::cmd_sync_rules(&base_dir));
     }
     if args.iter().any(|a| a == "--startup-enable") {
-        menu::ensure_admin(&args);
-        menu::cmd_startup(true, &base_dir);
-        return Ok(());
+        return command_result(menu::cmd_startup(true, &base_dir));
     }
     if args.iter().any(|a| a == "--startup-disable") {
-        menu::ensure_admin(&args);
-        menu::cmd_startup(false, &base_dir);
-        return Ok(());
+        return command_result(menu::cmd_startup(false, &base_dir));
     }
     if let Some(pos) = args.iter().position(|a| a == "--install-all") {
-        menu::ensure_admin(&args);
         let strat = args.get(pos + 1).map(|s| s.as_str());
-        menu::cmd_install_all(&base_dir, strat);
-        return Ok(());
+        return command_result(menu::cmd_install_all(&base_dir, strat));
     }
     if args.iter().any(|a| a == "--remove-all") {
-        menu::ensure_admin(&args);
-        menu::cmd_remove_all(&base_dir);
-        return Ok(());
+        return command_result(menu::cmd_remove_all(&base_dir));
     }
     if let Some(pos) = args.iter().position(|a| a == "--install-strategy") {
-        menu::ensure_admin(&args);
         let strat = args.get(pos + 1).map(|s| s.as_str());
-        menu::cmd_install_strategy(&base_dir, strat);
-        return Ok(());
+        return command_result(menu::cmd_install_strategy(&base_dir, strat));
+    }
+    if args.iter().any(|a| a == "--stop-service") {
+        return command_result(menu::is_admin() && menu::stop_zapret_service_gracefully());
     }
     if args.iter().any(|a| a == "--remove-service") {
-        menu::ensure_admin(&args);
-        menu::cmd_remove_strategy();
-        return Ok(());
+        return command_result(menu::cmd_remove_strategy());
     }
     if args.iter().any(|a| a == "--check-update") {
         menu::cmd_check_update(false);
@@ -107,12 +91,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         menu::cmd_check_update(true);
         return Ok(());
     }
-    if args
-        .iter()
-        .any(|a| a == "--update" || a == "--self-update")
-    {
-        menu::cmd_self_update(&base_dir);
-        return Ok(());
+    if args.iter().any(|a| a == "--update" || a == "--self-update") {
+        return command_result(menu::cmd_self_update(&base_dir));
     }
 
     // 3. Interactive Menu Mode
@@ -144,8 +124,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
 
-    let res = runtime.block_on(async_main(base_dir, is_daemon));
+    let res = runtime.block_on(async_main(base_dir.clone(), is_daemon));
     if let Err(e) = res {
+        if is_daemon {
+            logger::append_daemon_log(&base_dir, &format!("Startup/runtime failure: {e}"));
+        }
         eprintln!("\n[!] Ошибка запуска шлюза: {}", e);
         if !is_daemon && is_stdin_terminal() {
             menu::pause_exit();
@@ -176,6 +159,13 @@ fn is_stdin_terminal() -> bool {
     {
         true
     }
+}
+
+fn command_result(ok: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 fn get_base_dir() -> PathBuf {
@@ -236,18 +226,14 @@ fn print_help() {
 struct PidCleanup {
     pid_file: PathBuf,
     ip_file: PathBuf,
-    tg_pid_file: PathBuf,
-    tg_port: u16,
     base_dir: PathBuf,
 }
 
 impl Drop for PidCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.pid_file);
-        let _ = std::fs::remove_file(&self.ip_file);
-        let _ = self.tg_port;
-        let _ = std::fs::remove_file(&self.tg_pid_file);
         stop_recorded_tg_pid(&self.base_dir);
+        let _ = std::fs::remove_file(&self.ip_file);
+        let _ = std::fs::remove_file(&self.pid_file);
     }
 }
 
@@ -273,17 +259,11 @@ fn selected_tg_engine() -> TgEngine {
     }
 }
 
-/// Ensures Telegram proxy port (default: 1443) is free from previous/stale instances.
 fn stop_recorded_tg_pid(base_dir: &std::path::Path) {
-    let tg_pid_file = base_dir.join("tg_proxy.pid");
-    if let Ok(content) = std::fs::read_to_string(&tg_pid_file) {
-        if let Ok(pid) = content.trim().parse::<u32>() {
-            if pid > 0 && pid != std::process::id() {
-                let _ = zapret_tv_bridge_rs::win32::kill_pid(pid);
-            }
-        }
-    }
-    let _ = std::fs::remove_file(&tg_pid_file);
+    menu::stop_recorded_process(
+        &base_dir.join("tg_proxy.pid"),
+        &menu::tg_exe_candidates(base_dir),
+    );
 }
 
 fn spawn_builtin_gateway(
@@ -385,7 +365,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
 
     // Bind primary proxy and SOCKS5 listeners BEFORE writing PID/IP files
     // so a duplicate instance never clobbers or kills an already-running daemon!
-    let http_listener = match tokio::net::TcpListener::bind(http_addr).await {
+    let http_listener = match socks5::bind_proxy_listener(http_addr) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("\n[!] Ошибка: Порт {} занят или недоступен: {}", http_addr, e);
@@ -454,13 +434,9 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     let pid_file = base_dir.join("tv_proxy.pid");
     let ip_file = base_dir.join("tv_proxy.ip");
     let tg_pid_file = base_dir.join("tg_proxy.pid");
-    let _ = std::fs::write(&pid_file, std::process::id().to_string());
-    let _ = std::fs::write(&ip_file, format!("{}:{}", default_ip, http_addr.port()));
     let _cleanup = PidCleanup {
-        pid_file,
-        ip_file,
-        tg_pid_file: tg_pid_file.clone(),
-        tg_port,
+        pid_file: pid_file.clone(),
+        ip_file: ip_file.clone(),
         base_dir: base_dir.clone(),
     };
     logger::append_daemon_log(
@@ -529,13 +505,13 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         }
     });
 
+    std::fs::write(&ip_file, format!("{}:{}", default_ip, http_addr.port()))?;
+    std::fs::write(&pid_file, std::process::id().to_string())?;
+
     // 3. Telegram Proxy (Flowseal tg-ws-proxy WebSocket Bridge or internal FakeTLS fallback)
-    let standalone_tg_candidates = [
-        base_dir.join("bin").join("tgwsproxy.exe"),
-        base_dir.join("tgwsproxy.exe"),
-        base_dir.join("..").join("bin").join("tgwsproxy.exe"),
-    ];
-    let standalone_tg_exe = standalone_tg_candidates.into_iter().find(|p| p.is_file());
+    let standalone_tg_exe = menu::tg_exe_candidates(&base_dir)
+        .into_iter()
+        .find(|p| p.is_file());
 
     let engine = selected_tg_engine();
     let prefer_exe = match engine {
@@ -751,8 +727,6 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     _http_handle.abort();
     _socks5_handle.abort();
     _tg_handle.abort();
-
-    stop_recorded_tg_pid(&base_dir);
 
     let drain_start = std::time::Instant::now();
     let drain_timeout = std::time::Duration::from_secs(3);
