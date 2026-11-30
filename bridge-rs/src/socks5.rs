@@ -528,18 +528,25 @@ pub async fn run_socks5_accept_loop(
         println!("[SOCKS5] Dedicated listener active on {}", addr);
     }
 
+    let slots = Arc::new(tokio::sync::Semaphore::new(crate::proxy::MAX_PROXY_CONNECTIONS));
     loop {
         let (stream, _peer_addr) = match listener.accept().await {
             Ok(conn) => conn,
             Err(_) => {
                 metrics.inc_errors();
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            metrics.inc_errors();
+            continue;
         };
         let router_cloned = router.clone();
         let metrics_cloned = metrics.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_socks5_stream(stream, router_cloned, metrics_cloned).await;
         });
     }

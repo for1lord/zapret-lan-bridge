@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::access::{self, upstream_allowed};
 use crate::dns::{self, connect_to_remote};
@@ -15,6 +15,8 @@ use crate::socks5;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 pub const MAX_HEADER_SIZE: usize = 65536;
+const MAX_LOCAL_BODY_SIZE: usize = 65536;
+pub(crate) const MAX_PROXY_CONNECTIONS: usize = 512;
 pub const UPSTREAM_BUF_SIZE: usize = 32768; // 32 KB client -> remote
 pub const DOWNSTREAM_BUF_SIZE: usize = 262144; // 256 KB remote -> client (optimized for high-bitrate streaming)
 pub const SOCKET_BUF_SIZE: usize = 512 * 1024; // 512 KB OS socket buffer
@@ -52,20 +54,27 @@ pub async fn run_proxy_accept_loop(
         println!("[Proxy] Universal listener active on {}", addr);
     }
 
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(conn) => conn,
             Err(_) => {
                 metrics.inc_errors();
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };
 
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            metrics.inc_errors();
+            continue;
+        };
         let router = Arc::clone(&router);
         let metrics = Arc::clone(&metrics);
         let web_router = web_router.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_inbound_stream_with_web(stream, peer_addr, router, metrics, web_router)
                 .await;
         });
@@ -176,8 +185,9 @@ pub async fn handle_http_stream_with_web(
     let mut header_buf = Vec::with_capacity(2048);
     let mut temp = [0u8; 2048];
 
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let (header_len, is_connect, target) = loop {
-        let n = match timeout(HANDSHAKE_TIMEOUT, client.read(&mut temp)).await {
+        let n = match timeout_at(deadline, client.read(&mut temp)).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 metrics.inc_errors();
@@ -219,35 +229,54 @@ pub async fn handle_http_stream_with_web(
                     ));
                 }
 
+                if offset > MAX_HEADER_SIZE {
+                    send_http_error(&mut client, "431 Request Header Fields Too Large").await?;
+                    return Ok(());
+                }
                 if !is_connect {
-                    // Extract Host header for forward plain HTTP proxy
-                    for h in req.headers.iter() {
-                        if h.name.eq_ignore_ascii_case("Host") {
-                            if let Ok(v) = std::str::from_utf8(h.value) {
-                                target = v.to_string();
-                            }
-                            break;
+                    target = match request_authority(&path, req.headers) {
+                        Ok(authority) => authority,
+                        Err(_) => {
+                            send_http_error(&mut client, "400 Bad Request").await?;
+                            return Ok(());
                         }
-                    }
+                    };
                 }
                 if crate::logger::verbose_logging_enabled() {
                     eprintln!("[Proxy] HTTP request from {_peer_addr}: {method} {target} (path: {path}, is_connect={is_connect})");
                 }
                 if !is_connect && request_is_local(&path, &target, local_port) {
-                    let body_slice = if offset < header_buf.len() {
-                        &header_buf[offset..]
-                    } else {
-                        &[]
+                    let len = match request_content_length(req.headers) {
+                        Ok(len) if len <= MAX_LOCAL_BODY_SIZE as u64 => len as usize,
+                        Ok(_) => {
+                            send_http_error(&mut client, "413 Payload Too Large").await?;
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            send_http_error(&mut client, "400 Bad Request").await?;
+                            return Ok(());
+                        }
                     };
+                    let already_read = &header_buf[offset..];
+                    let mut body = vec![0; len];
+                    let initial = already_read.len().min(len);
+                    body[..initial].copy_from_slice(&already_read[..initial]);
+                    if initial < len && req.headers.iter().any(|h| {
+                        h.name.eq_ignore_ascii_case("expect") && h.value.eq_ignore_ascii_case(b"100-continue")
+                    }) {
+                        client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    }
+                    match timeout_at(deadline, client.read_exact(&mut body[initial..])).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            send_http_error(&mut client, "408 Request Timeout").await?;
+                            return Ok(());
+                        }
+                    }
                     return crate::web::handle_local_request(
-                        client,
-                        &method,
-                        &path,
-                        req.headers,
-                        body_slice,
-                        web_router,
-                    )
-                    .await;
+                        client, &method, &path, req.headers, &body, web_router,
+                    ).await;
                 }
                 break (offset, is_connect, target);
             }
@@ -258,15 +287,6 @@ pub async fn handle_http_stream_with_web(
                         .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                     let _ = client.flush().await;
-                    // Drain remaining in-flight incoming bytes from client socket to avoid TCP RST on Windows
-                    let mut drain_buf = [0u8; 4096];
-                    while let Ok(Ok(n)) =
-                        timeout(Duration::from_millis(50), client.read(&mut drain_buf)).await
-                    {
-                        if n == 0 {
-                            break;
-                        }
-                    }
                     metrics.inc_errors();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -290,6 +310,87 @@ pub async fn handle_http_stream_with_web(
     } else {
         handle_plain_http(client, &target, &header_buf, router, metrics).await
     }
+}
+
+async fn send_http_error(client: &mut TcpStream, status: &str) -> io::Result<()> {
+    client.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await
+}
+
+fn request_content_length(headers: &[httparse::Header<'_>]) -> io::Result<u64> {
+    let mut length = None;
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Transfer-Encoding requests are not supported"));
+        }
+        if header.name.eq_ignore_ascii_case("content-length") {
+            let value = std::str::from_utf8(header.value).unwrap_or("").trim();
+            if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Ambiguous Content-Length"));
+            }
+            length = Some(value.parse::<u64>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid Content-Length"))?);
+        }
+    }
+    Ok(length.unwrap_or(0))
+}
+
+fn request_authority(path: &str, headers: &[httparse::Header<'_>]) -> io::Result<String> {
+    use axum::http::{uri::Authority, Uri};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid HTTP authority");
+    let authority = if path.starts_with('/') && !path.starts_with("//") {
+        let mut hosts = headers.iter().filter(|h| h.name.eq_ignore_ascii_case("host"));
+        let Some(host) = hosts.next() else { return Ok(String::new()) };
+        if hosts.next().is_some() { return Err(invalid()); }
+        std::str::from_utf8(host.value).map_err(|_| invalid())?.parse::<Authority>().map_err(|_| invalid())?
+    } else {
+        let uri = path.parse::<Uri>().map_err(|_| invalid())?;
+        if uri.scheme_str() != Some("http") { return Err(invalid()); }
+        uri.authority().cloned().ok_or_else(invalid)?
+    };
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(invalid());
+    }
+    // Invalid explicit ports must not silently acquire the default port.
+    if authority.port().is_none() && authority.as_str() != authority.host() {
+        return Err(invalid());
+    }
+    Ok(authority.to_string())
+}
+
+fn prepare_plain_request<'a>(raw: &'a [u8], target: &str) -> io::Result<(Vec<u8>, &'a [u8], u64)> {
+    let mut headers = [httparse::EMPTY_HEADER; 256];
+    let mut request = httparse::Request::new(&mut headers);
+    let offset = match request.parse(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))? {
+        httparse::Status::Complete(offset) => offset,
+        httparse::Status::Partial => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete HTTP headers")),
+    };
+    let length = request_content_length(request.headers)?;
+    let mut stripped = vec!["host", "connection", "proxy-connection", "proxy-authorization",
+        "proxy-authenticate", "keep-alive", "te", "trailer", "upgrade", "content-length"];
+    for header in request.headers.iter().filter(|h| h.name.eq_ignore_ascii_case("connection") || h.name.eq_ignore_ascii_case("proxy-connection")) {
+        let value = std::str::from_utf8(header.value).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid Connection header"))?;
+        stripped.extend(value.split(',').map(str::trim));
+    }
+    let path = request.path.unwrap_or("/");
+    let path = if path.starts_with('/') { path.to_owned() } else {
+        path.parse::<axum::http::Uri>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid request URI"))?
+            .path_and_query().map(|value| {
+                let path = value.as_str();
+                if path.starts_with('?') { format!("/{path}") } else { path.to_owned() }
+            }).unwrap_or_else(|| "/".to_owned())
+    };
+    let mut out = format!("{} {} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n", request.method.unwrap_or(""), path).into_bytes();
+    if request.headers.iter().any(|h| h.name.eq_ignore_ascii_case("content-length")) {
+        out.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
+    }
+    for header in request.headers.iter().filter(|h| !stripped.iter().any(|name| name.eq_ignore_ascii_case(h.name))) {
+        out.extend_from_slice(header.name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(header.value);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    let buffered = (raw.len() - offset).min(length.min(usize::MAX as u64) as usize);
+    Ok((out, &raw[offset..offset + buffered], length - buffered as u64))
 }
 
 /// Handles RFC 7231 HTTP CONNECT tunneling with zero-copy bidirectional streaming.
@@ -411,6 +512,13 @@ pub async fn handle_plain_http(
     router: Arc<SmartRouter>,
     metrics: Arc<ProxyMetrics>,
 ) -> io::Result<()> {
+    let (headers, buffered_body, remaining) = match prepare_plain_request(initial_request, target) {
+        Ok(parts) => parts,
+        Err(e) => {
+            send_http_error(&mut client, "400 Bad Request").await?;
+            return Err(e);
+        }
+    };
     let (host, port) = parse_host_port(target, 80);
     if crate::logger::verbose_logging_enabled() {
         let peer = client
@@ -451,26 +559,27 @@ pub async fn handle_plain_http(
 
     tune_socket(&remote);
 
-    let outbound_request = rewrite_to_origin_form(initial_request);
-    if let Err(e) = remote.write_all(&outbound_request).await {
-        metrics.inc_errors();
-        return Err(e);
+    let (mut client_read, mut client_write) = client.split();
+    let (mut remote_read, mut remote_write) = remote.split();
+    let upload = async {
+        remote_write.write_all(&headers).await?;
+        remote_write.write_all(buffered_body).await?;
+        let copied = tokio::io::copy(&mut (&mut client_read).take(remaining), &mut remote_write).await?;
+        if copied != remaining { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete request body")); }
+        metrics.add_bytes_up(headers.len() as u64 + buffered_body.len() as u64 + copied);
+        remote_write.shutdown().await
+    };
+    let download = async {
+        let copied = tokio::io::copy(&mut remote_read, &mut client_write).await?;
+        metrics.add_bytes_down(copied);
+        if confirm_cache && copied > 0 { dns::remember_confirmed_ip(&host, remote_ip); }
+        client_write.shutdown().await
+    };
+    tokio::pin!(upload, download);
+    tokio::select! {
+        result = &mut upload => { result?; download.await }
+        result = &mut download => result,
     }
-    let _ = remote.flush().await;
-
-    relay_bidirectional(
-        client,
-        remote,
-        &host,
-        remote_ip,
-        confirm_cache,
-        UPSTREAM_BUF_SIZE,
-        DOWNSTREAM_BUF_SIZE,
-        "HTTP-PLAIN",
-        target,
-        metrics,
-    )
-    .await
 }
 
 #[inline]
@@ -772,16 +881,9 @@ fn is_autoconfig_path(path: &str) -> bool {
 }
 
 fn absolute_request_host(path: &str) -> Option<String> {
-    let rest = path
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .or_else(|| path.strip_prefix("//"))?;
-    let host = rest.split('/').next().unwrap_or(rest);
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
+    let uri = path.parse::<axum::http::Uri>().ok()?;
+    uri.scheme()?;
+    uri.authority().map(ToString::to_string)
 }
 
 /// Rewrites an absolute-form request line into origin-form before it reaches a website.
@@ -891,6 +993,52 @@ pub fn tune_socket(stream: &TcpStream) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn web_api_reads_body_sent_after_headers() {
+        let dir = std::env::temp_dir().join(format!("ztb_segmented_post_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("lists")).unwrap();
+        let router = Arc::new(SmartRouter::new(&dir));
+        let metrics = Arc::new(ProxyMetrics::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let web = crate::web::create_web_router_with_router(Arc::clone(&metrics),
+            crate::web::WebConfig::default_with_port(addr.port()), Some(Arc::clone(&router)));
+        let worker = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            handle_http_stream_with_web(stream, peer, router, metrics, web).await.unwrap();
+        });
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let payload = br#"{"domain":"segmented.test","mode":"target"}"#;
+        client.write_all(format!("POST /api/rules HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n", payload.len()).as_bytes()).await.unwrap();
+        let mut interim = [0; 25];
+        timeout(Duration::from_secs(3), client.read_exact(&mut interim)).await.unwrap().unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(payload).await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(3), client.read_to_end(&mut response)).await.unwrap().unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        worker.await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forward_request_uses_uri_authority_and_stops_at_first_body() {
+        let raw = b"POST http://example.org/a?b HTTP/1.0\r\nHost: wrong.test\r\nConnection: keep-alive, X-Hop\r\nX-Hop: hide\r\nProxy-Authorization: hidden\r\nContent-Length: 3\r\n\r\nabcGET http://wrong.test/ HTTP/1.1\r\n\r\n";
+        let mut headers = [httparse::EMPTY_HEADER; 16];
+        let mut request = httparse::Request::new(&mut headers);
+        request.parse(raw).unwrap();
+        let authority = request_authority(request.path.unwrap(), request.headers).unwrap();
+        assert_eq!(authority, "example.org");
+        let (headers, body, remaining) = prepare_plain_request(raw, &authority).unwrap();
+        let text = String::from_utf8(headers).unwrap();
+        assert!(text.starts_with("POST /a?b HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n"));
+        assert!(!text.contains("wrong.test") && !text.contains("X-Hop") && !text.contains("Authorization"));
+        assert_eq!(body, b"abc");
+        assert_eq!(remaining, 0);
+        assert_eq!(request_authority("http://example.org/", &[]).unwrap(), "example.org");
+        assert!(prepare_plain_request(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "example.org").is_err());
+    }
 
     #[test]
     fn test_parse_connect_target() {

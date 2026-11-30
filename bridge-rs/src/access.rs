@@ -175,6 +175,19 @@ pub fn upstream_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
                 && !is_reserved_v4(v4)
         }
         IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return upstream_allowed(IpAddr::V4(mapped), allow_loopback);
+            }
+            let segments = v6.segments();
+            // Reject transition ranges unless we can validate the embedded IPv4.
+            if segments[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                let bytes = v6.octets();
+                return upstream_allowed(IpAddr::V4(Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15])), false);
+            }
+            if segments[0] == 0x2002 || segments[..2] == [0x2001, 0] || segments[..3] == [0x64, 0xff9b, 1]
+                || (segments[..6] == [0; 6] && !v6.is_loopback()) {
+                return false;
+            }
             if v6.is_loopback() {
                 return allow_loopback;
             }
@@ -211,7 +224,7 @@ fn is_documentation_v4(v4: Ipv4Addr) -> bool {
 
 fn is_reserved_v4(v4: Ipv4Addr) -> bool {
     let o = v4.octets();
-    o[0] == 0 || o[0] >= 240
+    o[0] == 0 || o[0] >= 240 || o[..3] == [192, 0, 0] || (o[0] == 198 && (18..=19).contains(&o[1]))
 }
 
 fn is_unicast_link_local_v6(v6: Ipv6Addr) -> bool {
@@ -274,6 +287,15 @@ pub fn is_tcp_port_listening(port: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transition_addresses_respect_the_ipv4_policy() {
+        for input in ["::ffff:127.0.0.1", "::ffff:192.168.1.1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:c0a8:101::1", "198.18.1.1", "192.0.0.4"] {
+            assert!(!upstream_allowed(input.parse().unwrap(), false));
+        }
+        assert!(upstream_allowed("::ffff:8.8.8.8".parse().unwrap(), false));
+        assert!(upstream_allowed("64:ff9b::808:808".parse().unwrap(), false));
+    }
 
     #[test]
     fn tcp_port_listening_detection() {

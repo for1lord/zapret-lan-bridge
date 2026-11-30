@@ -218,7 +218,7 @@ fn print_help() {
     println!("  BRIDGE_SOCKS5_ADDR Dedicated SOCKS5 address (default: 0.0.0.0:1080)");
     println!("  BRIDGE_TG_PORT     Telegram Gateway port (default: 1443)");
     println!("  BRIDGE_TG_SECRET   Hex secret (32, 34 with 'dd', or 34+domain with 'ee')");
-    println!("  BRIDGE_TG_ENGINE   auto (default), builtin, or external");
+    println!("  BRIDGE_TG_ENGINE   builtin (default), auto, or external");
     println!("  BRIDGE_TG_CF_PROXY Optional Cloudflare domain or *.workers.dev fallback");
     println!("  BRIDGE_TLS_SPLIT   auto (default), always, or off (ClientHello fragmentation)");
 }
@@ -255,7 +255,8 @@ fn selected_tg_engine() -> TgEngine {
     {
         Some("external") | Some("exe") => TgEngine::External,
         Some("builtin") | Some("rust") => TgEngine::Builtin,
-        _ => TgEngine::Auto,
+        Some("auto") => TgEngine::Auto,
+        _ => TgEngine::Builtin,
     }
 }
 
@@ -280,7 +281,7 @@ fn spawn_builtin_gateway(
     let tg_config = zapret_tv_bridge_rs::faketls::TgGatewayConfig::new(
         tg_addr,
         tg_secret,
-        tg_masking.or_else(|| std::env::var("BRIDGE_TG_MASKING").ok()),
+        tg_masking,
     );
     tokio::spawn(async move {
         if let Err(e) = zapret_tv_bridge_rs::faketls::run_tg_gateway(tg_config, metrics).await {
@@ -321,18 +322,6 @@ fn spawn_tgws_exe(
         cmd.creation_flags(0x08000000);
     }
     cmd.spawn()
-}
-
-fn telegram_link_secret(raw: &str) -> String {
-    let s = raw.trim();
-    let prefix = s.get(..2).unwrap_or("").to_ascii_lowercase();
-    if prefix == "dd" || prefix == "ee" {
-        s.to_string()
-    } else if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-        format!("dd{s}")
-    } else {
-        s.to_string()
-    }
 }
 
 const TG_DC_ENDPOINTS: &[&str] = &[
@@ -388,34 +377,27 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     let metrics = Arc::new(metrics::ProxyMetrics::new());
 
     let secret_file = base_dir.join("tg_secret.txt");
-    let tg_secret_str = if let Ok(sec) = std::env::var("BRIDGE_TG_SECRET") {
-        sec
-    } else if secret_file.exists() {
-        let content = std::fs::read_to_string(&secret_file).unwrap_or_default();
-        let trimmed = content.trim().to_string();
-        if trimmed.len() >= 32 {
-            trimmed
-        } else {
-            let mut rnd = [0u8; 16];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
-            let s = hex::encode(rnd);
-            let _ = std::fs::write(&secret_file, &s);
-            s
-        }
-    } else {
-        let mut rnd = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
-        let s = hex::encode(rnd);
-        let _ = std::fs::write(&secret_file, &s);
-        s
+    let tg_secret_str = match std::env::var("BRIDGE_TG_SECRET") {
+        Ok(secret) => secret,
+        Err(std::env::VarError::NotPresent) => match std::fs::read_to_string(&secret_file) {
+            Ok(secret) => secret,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let random: [u8; 16] = rand::random();
+                let secret = hex::encode(random);
+                std::fs::write(&secret_file, &secret)?;
+                secret
+            }
+            Err(e) => return Err(format!("Не удалось прочитать tg_secret.txt: {e}").into()),
+        },
+        Err(_) => return Err("BRIDGE_TG_SECRET должен быть ASCII hex".into()),
     };
-
     let (tg_secret, tg_masking) = zapret_tv_bridge_rs::faketls::parse_secret(&tg_secret_str)
-        .unwrap_or_else(|_| {
-            let mut rnd = [0u8; 16];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
-            (rnd, None)
-        });
+        .map_err(|e| format!("Некорректный секрет Telegram (tg_secret.txt / BRIDGE_TG_SECRET): {e}"))?;
+    let tg_masking = match std::env::var("BRIDGE_TG_MASKING") {
+        Ok(name) if zapret_tv_bridge_rs::faketls::valid_masking_domain(&name) => Some(name),
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => return Err("Некорректный BRIDGE_TG_MASKING".into()),
+        Err(std::env::VarError::NotPresent) => tg_masking,
+    };
 
     let tg_port: u16 = std::env::var("BRIDGE_TG_PORT")
         .ok()
@@ -464,7 +446,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     });
 
     let tg_process_secret = tg_secret_str.trim().to_string();
-    let tg_link_secret = telegram_link_secret(&tg_process_secret);
+    let tg_link_secret = menu::format_telegram_secret(&tg_process_secret);
 
     let web_config = zapret_tv_bridge_rs::web::WebConfig::new(
         http_addr.port(),
@@ -666,6 +648,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     // Coordinated execution with startup fault detection and clean listener abort
     if is_daemon {
         let mut tg_restarts = 0u32;
+        let mut tg_started = std::time::Instant::now();
         loop {
             tokio::select! {
                 res = &mut _http_handle => {
@@ -677,6 +660,9 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
                     return Err("SOCKS5 listener stopped".into());
                 }
                 res = &mut _tg_handle => {
+                    if tg_started.elapsed() >= std::time::Duration::from_secs(300) {
+                        tg_restarts = 0;
+                    }
                     tg_restarts += 1;
                     logger::append_daemon_log(&base_dir, &format!("TG gateway stopped: {res:?} (attempt {tg_restarts})"));
                     if tg_restarts > 3 {
@@ -684,6 +670,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
                         _tg_handle = tokio::spawn(std::future::pending::<Result<(), std::io::Error>>());
                     } else {
                         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                        tg_started = std::time::Instant::now();
                         _tg_handle = spawn_builtin_gateway(
                             tg_addr,
                             tg_secret,

@@ -464,6 +464,7 @@ pub trait RoutingEngine: Send + Sync {
 pub struct SmartRouter {
     pub base_dir: PathBuf,
     pub lists_dir: PathBuf,
+    user_rules_edit: parking_lot::Mutex<()>,
     mmap: Option<Mmap>,
     bucket_table: [BucketEntry; BUCKET_TABLE_ENTRIES],
     header: Option<BinaryHeaderV2>,
@@ -647,7 +648,7 @@ fn clean_domain_name(domain: &str) -> Option<String> {
     if text.is_empty()
         || !text
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
     {
         return None;
     }
@@ -680,6 +681,44 @@ pub fn host_matches_any(domain: &str, suffixes: &[&str]) -> bool {
         .any(|suffix| host_has_suffix(domain, suffix))
 }
 
+const MAX_USER_RULES: usize = 4096;
+
+fn user_list_domain(line: &str) -> Option<String> {
+    clean_domain_name(line.split('#').next()?.trim().trim_start_matches("*."))
+}
+
+fn read_user_list(path: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+fn set_user_list_line(previous: &str, domain: &str, enabled: bool) -> String {
+    let mut next = String::with_capacity(previous.len() + domain.len() + 1);
+    let mut found = false;
+    for line in previous.lines() {
+        if user_list_domain(line).as_deref() == Some(domain) {
+            if !enabled || found { continue; }
+            found = true;
+        }
+        next.push_str(line);
+        next.push('\n');
+    }
+    if enabled && !found { next.push_str(domain); next.push('\n'); }
+    next
+}
+
+fn replace_user_list(path: &Path, content: &str) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("txt.{:016x}.tmp", rand::random::<u64>()));
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
+    let result = file.write_all(content.as_bytes());
+    drop(file);
+    let result = result.and_then(|_| fs::rename(&temp, path));
+    if result.is_err() { let _ = fs::remove_file(temp); }
+    result
+}
+
 const BIG_LIST_BYTES: u64 = 256 * 1024;
 
 impl SmartRouter {
@@ -690,6 +729,7 @@ impl SmartRouter {
         let mut router = Self {
             base_dir,
             lists_dir,
+            user_rules_edit: parking_lot::Mutex::new(()),
             mmap: None,
             bucket_table: [BucketEntry::default(); BUCKET_TABLE_ENTRIES],
             header: None,
@@ -1577,66 +1617,57 @@ impl SmartRouter {
         false
     }
 
-    /// Dynamically tracks new target domains in-memory and appends to user list file.
+    /// Dynamically tracks new target domains in-memory and persists them in the user list.
     pub fn auto_add_domain(&self, domain: &str) {
-        let Some(domain) = clean_domain_name(domain) else {
-            return;
-        };
-        if self.domain_persisted(&domain) {
-            return;
-        }
-        {
-            let mut auto = self.auto_added_domains.write();
-            if auto.contains(&domain) {
-                return;
-            }
-            auto.insert(domain.clone());
-        }
-
+        let Some(domain) = clean_domain_name(domain) else { return };
+        let _edit = self.user_rules_edit.lock();
+        if self.domain_persisted(&domain) { return; }
         let user_path = self.lists_dir.join("list-general-user.txt");
-        if let Ok(mut file) = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(user_path)
-        {
-            let _ = writeln!(file, "{domain}");
-            println!("[SmartRouter] Domain {domain} dynamically registered for acceleration");
-            if RELOAD_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = RELOAD_NOTIFY.send(());
-            }
+        let Ok(old) = read_user_list(&user_path) else { return };
+        if old.lines().count() >= MAX_USER_RULES { return; }
+        let next = set_user_list_line(&old, &domain, true);
+        if replace_user_list(&user_path, &next).is_ok() {
+            self.auto_added_domains.write().insert(domain);
+            if RELOAD_ARMED.load(std::sync::atomic::Ordering::Relaxed) { let _ = RELOAD_NOTIFY.send(()); }
         }
     }
 
-    /// Adds a user-specified domain to `list-general-user.txt` or `list-exclude-user.txt`
-    /// and updates in-memory sets immediately without restarting the process.
+    /// Persists a domain in exactly one user list and updates the in-memory rules.
     pub fn add_user_domain(&self, raw: &str, exclude: bool) -> Result<String, &'static str> {
         let domain = clean_domain_name(raw).ok_or("Некорректный домен (введите имя вида example.com)")?;
-        let _ = fs::create_dir_all(&self.lists_dir);
-
-        if exclude {
-            let mut exc = self.exclude_domains.write();
-            if exc.insert(domain.clone()) {
-                let path = self.lists_dir.join("list-exclude-user.txt");
-                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(f, "{domain}");
-                }
-            }
+        let _edit = self.user_rules_edit.lock();
+        let io_err = |_| "Не удалось записать пользовательские правила";
+        fs::create_dir_all(&self.lists_dir).map_err(io_err)?;
+        let target_path = self.lists_dir.join("list-general-user.txt");
+        let exclude_path = self.lists_dir.join("list-exclude-user.txt");
+        let old_target = read_user_list(&target_path).map_err(io_err)?;
+        let old_exclude = read_user_list(&exclude_path).map_err(io_err)?;
+        let (first, first_old, second, second_old) = if exclude {
+            (&exclude_path, &old_exclude, &target_path, &old_target)
         } else {
-            {
-                let mut exc = self.exclude_domains.write();
-                exc.remove(&domain);
-            }
-            let mut user = self.user_domains.write();
-            if user.insert(domain.clone()) {
-                let path = self.lists_dir.join("list-general-user.txt");
-                if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-                    let _ = writeln!(f, "{domain}");
-                }
-                if RELOAD_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = RELOAD_NOTIFY.send(());
-                }
-            }
+            (&target_path, &old_target, &exclude_path, &old_exclude)
+        };
+        let first_new = set_user_list_line(first_old, &domain, true);
+        let second_new = set_user_list_line(second_old, &domain, false);
+        let old_count = old_target.lines().filter(|line| user_list_domain(line).is_some()).count()
+            + old_exclude.lines().filter(|line| user_list_domain(line).is_some()).count();
+        let new_count = first_new.lines().filter(|line| user_list_domain(line).is_some()).count()
+            + second_new.lines().filter(|line| user_list_domain(line).is_some()).count();
+        if new_count > MAX_USER_RULES && new_count > old_count { return Err("Достигнут лимит пользовательских правил"); }
+        let changed = &first_new != first_old || &second_new != second_old;
+        if &first_new != first_old { replace_user_list(first, &first_new).map_err(io_err)?; }
+        if &second_new != second_old && replace_user_list(second, &second_new).is_err() {
+            if &first_new != first_old { let _ = replace_user_list(first, first_old); }
+            return Err("Не удалось переключить правило между списками");
         }
+        let mut exclusions = HashSet::new();
+        Self::load_list_file(self.lists_dir.join("list-exclude.txt"), &mut exclusions);
+        Self::load_list_file(&exclude_path, &mut exclusions);
+        *self.exclude_domains.write() = exclusions;
+        self.auto_added_domains.write().remove(&domain);
+        if exclude { self.user_domains.write().remove(&domain); }
+        else { self.user_domains.write().insert(domain.clone()); }
+        if changed && RELOAD_ARMED.load(std::sync::atomic::Ordering::Relaxed) { let _ = RELOAD_NOTIFY.send(()); }
         Ok(domain)
     }
 
@@ -1704,6 +1735,25 @@ impl RoutingEngine for SmartRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_rules_move_between_lists_without_merging_lines() {
+        let dir = std::env::temp_dir().join(format!("ztb_rule_move_{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(dir.join("lists")).unwrap();
+        fs::write(dir.join("lists/list-exclude-user.txt"), "keep.test\nmove.test").unwrap();
+        fs::write(dir.join("lists/list-general-user.txt"), "old.test").unwrap();
+        let mut router = SmartRouter::new(&dir);
+        router.add_user_domain("move.test", false).unwrap();
+        router.reload_lists();
+        assert_eq!(router.should_route("move.test"), (true, "target_routed"));
+        assert_eq!(router.list_user_rules(), (vec!["move.test".into(), "old.test".into()], vec!["keep.test".into()]));
+        router.add_user_domain("move.test", true).unwrap();
+        router.reload_lists();
+        assert_eq!(router.should_route("move.test"), (false, "exclude_direct"));
+        assert_eq!(router.list_user_rules().0, vec![String::from("old.test")]);
+        drop(router);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_binary_header_v2_layout_and_size() {

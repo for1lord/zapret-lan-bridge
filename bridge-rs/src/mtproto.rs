@@ -536,6 +536,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWebSocket<S> {
         // Read HTTP 101 response
         let mut header_buf = [0u8; 1024];
         let mut total_read = 0;
+        let mut accept_hash = sha1::Sha1::new();
+        accept_hash.update(ws_key.as_bytes());
+        accept_hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let expected_accept = base64_encode(&accept_hash.finalize());
         let mut status_ok = false;
 
         while total_read < header_buf.len() {
@@ -550,9 +554,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWebSocket<S> {
             }
             total_read += 1;
             if total_read >= 4 && &header_buf[total_read - 4..total_read] == b"\r\n\r\n" {
-                let resp_str = String::from_utf8_lossy(&header_buf[..total_read]);
-                if resp_str.starts_with("HTTP/1.1 101") || resp_str.starts_with("HTTP/1.0 101") {
-                    status_ok = true;
+                let mut headers = [httparse::EMPTY_HEADER; 64];
+                let mut response = httparse::Response::new(&mut headers);
+                if response.parse(&header_buf[..total_read]).is_ok_and(|status| status.is_complete()) {
+                    let mut accepts = response.headers.iter().filter(|header| header.name.eq_ignore_ascii_case("Sec-WebSocket-Accept"));
+                    status_ok = response.code == Some(101)
+                        && accepts.next().and_then(|header| std::str::from_utf8(header.value).ok()).is_some_and(|value| value.trim() == expected_accept)
+                        && accepts.next().is_none();
                 }
                 break;
             }
@@ -876,6 +884,10 @@ where
         }
     };
 
+    if !matches!(parsed.dc_id, 1..=5 | 203) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown MTProto data center"));
+    }
+
     let codec = ProtoCodec::from_tag(&parsed.proto_tag).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -999,19 +1011,9 @@ where
         Ok::<(), io::Error>(())
     };
 
-    tokio::select! {
-        r1 = client_to_upstream => {
-            if let Err(e) = r1 {
-                metrics.inc_errors();
-                return Err(e);
-            }
-        }
-        r2 = upstream_to_client => {
-            if let Err(e) = r2 {
-                metrics.inc_errors();
-                return Err(e);
-            }
-        }
+    if let Err(e) = tokio::try_join!(client_to_upstream, upstream_to_client) {
+        metrics.inc_errors();
+        return Err(e);
     }
 
     Ok(())

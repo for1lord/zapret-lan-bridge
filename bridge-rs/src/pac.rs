@@ -59,7 +59,7 @@ fn cached_tables(lists: &Path, stamp: &str) -> (String, String) {
     (targets, excludes)
 }
 
-fn usable_proxy_host(host: &str, default: &str) -> String {
+pub(crate) fn usable_proxy_host(host: &str, default: &str) -> String {
     let host = host.trim();
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host.to_string();
@@ -94,8 +94,10 @@ fn render_pac(host: &str, port: u16, target_object: &str, exclude_object: &str) 
     var h = String(host).toLowerCase();
     if (bridgePlain(h) || bridgeEnds(h, ".local") || bridgeEnds(h, ".lan") || bridgeEnds(h, ".internal") || h === "localhost") return "DIRECT";
     if (bridgePrivate(h)) return "DIRECT";
-    if (bridgeListed(h, BRIDGE_DIRECT_SUFFIXES) || bridgeObj(h, BRIDGE_FILE_EXCLUDES)) return "DIRECT";
-    if (bridgeListed(h, BRIDGE_PROXY_SUFFIXES) || bridgeObj(h, BRIDGE_FILE_TARGETS)) return proxy;
+    if (bridgeObj(h, BRIDGE_FILE_EXCLUDES)) return "DIRECT";
+    if (bridgeListed(h, BRIDGE_PROXY_SUFFIXES)) return proxy;
+    if (bridgeListed(h, BRIDGE_DIRECT_SUFFIXES)) return "DIRECT";
+    if (bridgeObj(h, BRIDGE_FILE_TARGETS)) return proxy;
     if (h.indexOf("animevost") >= 0 || h.indexOf("anilibria") >= 0 || h.indexOf("animedia") >= 0 || h.indexOf("jut.su") >= 0 || h.indexOf("animego") >= 0 || h.indexOf("rezka") >= 0) return proxy;
     if (bridgeEnds(h, ".ru") || bridgeEnds(h, ".su") || bridgeEnds(h, ".by") || bridgeEnds(h, ".kz") || bridgeEnds(h, ".xn--p1ai")) return "DIRECT";
     return proxy;

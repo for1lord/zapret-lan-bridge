@@ -703,7 +703,7 @@ async fn rules_add_handler(
     }
 }
 
-async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> Html<String> {
+async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> Response {
     let host_header = req.headers().get("host").and_then(|v| v.to_str().ok());
     let (host, port) = pac::resolve_proxy_target(
         host_header,
@@ -712,18 +712,18 @@ async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> 
         state.config.proxy_port,
     );
 
+    let trusted = req.extensions().get::<WebPeer>().is_some_and(|peer| peer.0.ip().is_loopback())
+        && loopback_host(req.headers());
+    let default_host = pac::usable_proxy_host(&state.config.default_ip, "127.0.0.1");
+    let host = if trusted { default_host.clone() } else { pac::usable_proxy_host(&host, &default_host) };
     let snap = state.metrics.snapshot();
     let uptime = state.config.start_time.elapsed().as_secs();
     let contours = state.contours_status();
-    Html(render_dashboard_html(
-        &host,
-        port,
-        state.config.tg_port,
-        &state.config.tg_secret,
-        uptime,
-        &snap,
-        &contours,
-    ))
+    let secret: &str = if trusted { &state.config.tg_secret } else { "" };
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Html(render_dashboard_html(&host, port, state.config.tg_port, secret, uptime, &snap, &contours)),
+    ).into_response()
 }
 
 async fn fallback_404() -> (StatusCode, [(&'static str, &'static str); 2], &'static str) {
@@ -746,25 +746,21 @@ pub async fn handle_local_request(
     body_payload: &[u8],
     router: Router,
 ) -> io::Result<()> {
-    // Normalize path: extract clean relative URI if absolute URI was provided
-    let clean_uri = if let Some(idx) = path.find("://") {
-        if let Some(slash_idx) = path[idx + 3..].find('/') {
-            &path[idx + 3 + slash_idx..]
-        } else {
-            "/"
-        }
-    } else {
-        path
-    };
-
+    let absolute = path.parse::<axum::http::Uri>().ok().filter(|uri| uri.scheme().is_some());
+    let clean_uri = absolute.as_ref().map(|uri| uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/")).unwrap_or(path);
+    let authority = absolute.as_ref().and_then(|uri| uri.authority());
     let mut req_builder = axum::http::Request::builder().method(method).uri(clean_uri);
     if let Ok(peer) = client.peer_addr() {
         req_builder = req_builder.extension(WebPeer(peer));
     }
-
+    if let Some(host) = authority {
+        req_builder = req_builder.header(HOST, host.as_str());
+    }
     for h in headers.iter() {
         if let Ok(name) = axum::http::header::HeaderName::from_bytes(h.name.as_bytes()) {
-            req_builder = req_builder.header(name, h.value);
+            if name != HOST || authority.is_none() {
+                req_builder = req_builder.header(name, h.value);
+            }
         }
     }
 
@@ -844,6 +840,7 @@ fn escape_html(input: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn format_bytes_human(bytes: u64) -> String {
@@ -885,6 +882,32 @@ fn render_dashboard_html(
     contours: &ContoursStatus,
 ) -> String {
     let clean_tg_secret = crate::menu::format_telegram_secret(tg_secret);
+    let telegram_section = if clean_tg_secret.is_empty() {
+        format!(r#"<div class="section"><div class="section-title">3. Telegram MTProto Proxy</div><p class="info-text">Получите ссылку в пункте 3 меню на ПК со шлюзом или откройте http://127.0.0.1:{proxy_port}/ на этом ПК.</p></div>"#)
+    } else {
+        format!(r#"    <!-- Section 3: Telegram MTProto WebSocket -->
+    <div class="section">
+      <div class="section-title">3. Telegram MTProto Proxy (1 клик)</div>
+      <p class="info-text">Стабильное прямое подключение Telegram без задержек (поддерживает любые аккаунты):</p>
+      <div class="btn-group">
+        <a class="btn btn-tg" href="tg://proxy?server={ip}&port={tg_port}&secret={tg_secret}" onclick="handleTgClick(event, 'tg://proxy?server={ip}&port={tg_port}&secret={tg_secret}', '{ip}', '{tg_port}', '{tg_secret}')">⚡ Подключить в Telegram</a>
+        <button class="btn" style="background: #1e293b; border: 1px solid var(--border); color: #fff;" onclick="copyText('tg://proxy?server={ip}&port={tg_port}&secret={tg_secret}', this)">📋 Скопировать ссылку tg://</button>
+      </div>
+      <div id="tg-toast" style="display:none; margin-top: 8px; font-size: 13px; color: var(--accent); background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); padding: 8px 12px; border-radius: 6px;">
+        ✓ Ссылка скопирована! Если Telegram не открылся автоматически, вставьте её в диалог «Избранное» (Saved Messages) в Telegram и нажмите на неё.
+      </div>
+      <div class="val-row" style="margin-top: 10px;">
+        <span>Сервер: <code>{ip}</code> &bull; Порт: <code>{tg_port}</code></span>
+        <button class="copy-btn" onclick="copyText('{ip}:{tg_port}', this)">Копировать</button>
+      </div>
+      <div class="val-row" style="margin-top: 6px;">
+        <span>Секрет: <code>{tg_secret}</code></span>
+        <button class="copy-btn" onclick="copyText('{tg_secret}', this)">Копировать</button>
+      </div>
+    </div>
+
+"#, tg_secret = clean_tg_secret)
+    };
 
     let active_contours_count =
         (contours.zapret_active as u8) + (contours.gateway_active as u8) + (contours.tg_active as u8);
@@ -1483,26 +1506,7 @@ document.addEventListener('DOMContentLoaded', () => {{
       </div>
     </div>
 
-    <!-- Section 3: Telegram MTProto WebSocket -->
-    <div class="section">
-      <div class="section-title">3. Telegram MTProto Proxy (1 клик)</div>
-      <p class="info-text">Стабильное прямое подключение Telegram без задержек (поддерживает любые аккаунты):</p>
-      <div class="btn-group">
-        <a class="btn btn-tg" href="tg://proxy?server={ip}&port={tg_port}&secret={tg_secret}" onclick="handleTgClick(event, 'tg://proxy?server={ip}&port={tg_port}&secret={tg_secret}', '{ip}', '{tg_port}', '{tg_secret}')">⚡ Подключить в Telegram</a>
-        <button class="btn" style="background: #1e293b; border: 1px solid var(--border); color: #fff;" onclick="copyText('tg://proxy?server={ip}&port={tg_port}&secret={tg_secret}', this)">📋 Скопировать ссылку tg://</button>
-      </div>
-      <div id="tg-toast" style="display:none; margin-top: 8px; font-size: 13px; color: var(--accent); background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); padding: 8px 12px; border-radius: 6px;">
-        ✓ Ссылка скопирована! Если Telegram не открылся автоматически, вставьте её в диалог «Избранное» (Saved Messages) в Telegram и нажмите на неё.
-      </div>
-      <div class="val-row" style="margin-top: 10px;">
-        <span>Сервер: <code>{ip}</code> &bull; Порт: <code>{tg_port}</code></span>
-        <button class="copy-btn" onclick="copyText('{ip}:{tg_port}', this)">Копировать</button>
-      </div>
-      <div class="val-row" style="margin-top: 6px;">
-        <span>Секрет: <code>{tg_secret}</code></span>
-        <button class="copy-btn" onclick="copyText('{tg_secret}', this)">Копировать</button>
-      </div>
-    </div>
+    {telegram_section}
 
     <!-- Section 4: Supercell Gaming (Clash Royale & Brawl Stars) -->
     <div class="section">
@@ -1623,8 +1627,7 @@ document.addEventListener('DOMContentLoaded', () => {{
 </html>"#,
         ip = ip,
         proxy_port = proxy_port,
-        tg_port = tg_port,
-        tg_secret = clean_tg_secret,
+        telegram_section = telegram_section,
         overall_badge_cls = overall_badge_cls,
         overall_badge_text = overall_badge_text,
         zapret_cls = zapret_cls,
@@ -1804,6 +1807,24 @@ mod tests {
         assert!(parsed.contours.gateway_active);
         assert_eq!(parsed.contours.http_port, 8080);
         assert_eq!(parsed.contours.tg_port, 1443);
+    }
+
+    #[tokio::test]
+    async fn dashboard_only_discloses_secret_on_loopback() {
+        let mut config = WebConfig::default_with_port(8080);
+        config.default_ip = "192.168.1.2".into();
+        config.tg_secret = format!("ee{}", "01".repeat(15));
+        let secret = config.tg_secret.clone();
+        let app = create_web_router(Arc::new(ProxyMetrics::new()), config);
+        for (peer, host, allowed) in [("192.168.1.3:12345", "127.0.0.1:8080", false),
+            ("127.0.0.1:12345", "127.0.0.1:8080", true), ("127.0.0.1:12345", "unsafe'hostname.lan", false)] {
+            let response = app.clone().oneshot(Request::builder().uri("/").header(HOST, host)
+                .extension(WebPeer(peer.parse().unwrap())).body(Body::empty()).unwrap()).await.unwrap();
+            let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            assert_eq!(body.contains(&secret), allowed);
+            assert!(!body.contains("unsafe'hostname.lan"));
+        }
     }
 
     #[tokio::test]

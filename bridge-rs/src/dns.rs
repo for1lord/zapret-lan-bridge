@@ -586,17 +586,7 @@ fn push_ips(out: &mut Vec<Candidate>, ips: Option<Vec<Ipv4Addr>>, confirm_before
 }
 
 async fn lookup_public(hostname: &str, allow_local: bool, out: &mut Vec<Candidate>) {
-    // Tier 1: Fast TCP:53 to public resolvers (immune to UDP:53 response injection).
-    let (res_cf, res_goog) = race_dns_pair(
-        query_dns_tcp("1.1.1.1", hostname),
-        query_dns_tcp("8.8.8.8", hostname),
-    )
-    .await;
-    if push_ips(out, res_cf, false, allow_local) | push_ips(out, res_goog, false, allow_local) {
-        return;
-    }
-
-    // Tier 2: Encrypted DoT:853 (immune to port-53 filtering and plaintext interception).
+    // Try authenticated DNS first rather than sending queries in cleartext.
     let (res_cf_dot, res_goog_dot) = race_dns_pair(
         query_dns_dot("1.1.1.1", "cloudflare-dns.com", hostname),
         query_dns_dot("8.8.8.8", "dns.google", hostname),
@@ -608,7 +598,7 @@ async fn lookup_public(hostname: &str, allow_local: bool, out: &mut Vec<Candidat
         return;
     }
 
-    // Tier 3: Encrypted DoH:443 fallback when both port 53 and 853 are restricted.
+    // Fall back to encrypted DoH on HTTPS port 443.
     let (res_cf_doh, res_goog_doh) = race_dns_pair(
         query_dns_doh("1.1.1.1", "cloudflare-dns.com", hostname),
         query_dns_doh("8.8.8.8", "dns.google", hostname),
@@ -620,20 +610,27 @@ async fn lookup_public(hostname: &str, allow_local: bool, out: &mut Vec<Candidat
         return;
     }
 
-    // Tier 4: Domestic non-poisoned DoT:853 + TCP:53 fallback.
+    let (res_cf, res_goog) = race_dns_pair(
+        query_dns_tcp("1.1.1.1", hostname),
+        query_dns_tcp("8.8.8.8", hostname),
+    ).await;
+    if push_ips(out, res_cf, true, allow_local) | push_ips(out, res_goog, true, allow_local) {
+        return;
+    }
+
+    // Additional DoT and plaintext fallbacks.
     let (res_ya_dot, res_ya_tcp) = race_dns_pair(
         query_dns_dot("77.88.8.8", "common.dot.dns.yandex.net", hostname),
         query_dns_tcp("77.88.8.2", hostname),
     )
     .await;
     if push_ips(out, res_ya_dot, false, allow_local)
-        | push_ips(out, res_ya_tcp, false, allow_local)
+        | push_ips(out, res_ya_tcp, true, allow_local)
     {
         return;
     }
 
-    // Tier 4: Last-resort UDP:53. Require downstream confirmation before caching
-    // so an ISP-injected UDP:53 response cannot poison GLOBAL_DNS_CACHE.
+    // Last-resort UDP:53; defer caching until the connection carries data.
     let (res_cf_udp, res_goog_udp) = race_dns_pair(
         query_dns_udp("1.1.1.1", hostname),
         query_dns_udp("8.8.8.8", hostname),

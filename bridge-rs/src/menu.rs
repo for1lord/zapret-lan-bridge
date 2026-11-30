@@ -164,15 +164,12 @@ pub fn is_tg_proxy_running(base_dir: &Path) -> (bool, Option<u32>) {
 
 /// Formats a raw Telegram secret (`32 hex`, `dd...`, or `ee...` FakeTLS masking secret) for `tg://proxy` links.
 pub fn format_telegram_secret(raw: &str) -> String {
-    let s = raw.trim();
-    let prefix = s.get(..2).unwrap_or("").to_ascii_lowercase();
-    if prefix == "dd" || prefix == "ee" {
-        s.to_string()
-    } else if s.len() == 32 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-        format!("dd{s}")
-    } else {
-        s.to_string()
+    let raw = raw.trim();
+    if crate::faketls::parse_secret(raw).is_err() {
+        return String::new();
     }
+    let canonical = raw.to_ascii_lowercase();
+    if canonical.len() == 32 { format!("dd{canonical}") } else { canonical }
 }
 
 /// Fast zero-process Win32 query of the `zapret` service state and active strategy via SCM and Registry.
