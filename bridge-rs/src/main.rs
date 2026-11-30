@@ -218,7 +218,7 @@ fn print_help() {
     println!("  BRIDGE_SOCKS5_ADDR Dedicated SOCKS5 address (default: 0.0.0.0:1080)");
     println!("  BRIDGE_TG_PORT     Telegram Gateway port (default: 1443)");
     println!("  BRIDGE_TG_SECRET   Hex secret (32, 34 with 'dd', or 34+domain with 'ee')");
-    println!("  BRIDGE_TG_ENGINE   builtin (default), auto, or external");
+    println!("  BRIDGE_TG_ENGINE   auto (default), builtin, or external");
     println!("  BRIDGE_TG_CF_PROXY Optional Cloudflare domain or *.workers.dev fallback");
     println!("  BRIDGE_TLS_SPLIT   auto (default), always, or off (ClientHello fragmentation)");
 }
@@ -255,8 +255,7 @@ fn selected_tg_engine() -> TgEngine {
     {
         Some("external") | Some("exe") => TgEngine::External,
         Some("builtin") | Some("rust") => TgEngine::Builtin,
-        Some("auto") => TgEngine::Auto,
-        _ => TgEngine::Builtin,
+        _ => TgEngine::Auto,
     }
 }
 
@@ -292,16 +291,16 @@ fn spawn_builtin_gateway(
 
 fn spawn_tgws_exe(
     exe: &std::path::Path,
-    port: u16,
+    addr: SocketAddr,
     secret: &str,
     base: &std::path::Path,
 ) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
         "--host",
-        "0.0.0.0",
+        &addr.ip().to_string(),
         "--port",
-        &port.to_string(),
+        &addr.port().to_string(),
         "--secret",
         secret,
     ]);
@@ -446,8 +445,10 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         }
     });
 
-    let tg_process_secret = tg_secret_str.trim().to_string();
-    let tg_link_secret = menu::format_telegram_secret(&tg_process_secret);
+    // The bundled helper expects exactly 32 hex digits; keep FakeTLS masking
+    // secrets on the built-in path so the advertised link remains valid.
+    let tg_process_secret = hex::encode(tg_secret);
+    let tg_link_secret = menu::format_telegram_secret(&tg_secret_str);
 
     let web_config = zapret_tv_bridge_rs::web::WebConfig::new(
         http_addr.port(),
@@ -497,11 +498,13 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         .find(|p| p.is_file());
 
     let engine = selected_tg_engine();
-    let prefer_exe = match engine {
-        TgEngine::External => true,
-        TgEngine::Auto => standalone_tg_exe.is_some(),
-        TgEngine::Builtin => false,
-    };
+    let prefer_exe = engine != TgEngine::Builtin && tg_masking.is_none();
+    if engine == TgEngine::External && !prefer_exe {
+        logger::append_daemon_log(
+            &base_dir,
+            "Using the built-in Telegram engine for a masking-domain secret",
+        );
+    }
 
     // Terminate any stale process from a prior run before checking the port
     stop_recorded_tg_pid(&base_dir);
@@ -525,31 +528,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         }
         tokio::spawn(std::future::pending::<Result<(), std::io::Error>>())
     } else if let Some(exe_path) = standalone_tg_exe.filter(|_| prefer_exe) {
-        let mut cmd = std::process::Command::new(&exe_path);
-        cmd.args([
-            "--host",
-            &tg_addr.ip().to_string(),
-            "--port",
-            &tg_addr.port().to_string(),
-            "--secret",
-            &tg_process_secret,
-        ]);
-        for dc in TG_DC_ENDPOINTS {
-            cmd.arg("--dc-ip").arg(dc);
-        }
-        let tg_log_path = base_dir.join("tg_proxy.log");
-        if let Some(s) = tg_log_path.to_str() {
-            cmd.args(["--log-file", s]);
-        }
-        cmd.current_dir(&base_dir);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        match cmd.spawn() {
+        match spawn_tgws_exe(&exe_path, tg_addr, &tg_process_secret, &base_dir) {
             Ok(child) => {
                 let c_pid = child.id();
                 let _ = std::fs::write(&tg_pid_file, c_pid.to_string());
@@ -563,7 +542,6 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
                 let exe_bg = exe_path.clone();
                 let secret_bg = tg_process_secret.clone();
                 let base_bg = base_dir.clone();
-                let port_bg = tg_addr.port();
                 let metrics_fb = Arc::clone(&metrics);
                 let masking_fb = tg_masking.clone();
                 tokio::spawn(async move {
@@ -596,7 +574,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
                                 }
                                 eprintln!("[TgWsProxy] process stopped ({other:?}). Restarting in 3s; HTTP proxy stays up");
                                 tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-                                match spawn_tgws_exe(&exe_bg, port_bg, &secret_bg, &base_bg) {
+                                match spawn_tgws_exe(&exe_bg, tg_addr, &secret_bg, &base_bg) {
                                     Ok(next) => {
                                         let _ =
                                             std::fs::write(&pid_file_copy, next.id().to_string());

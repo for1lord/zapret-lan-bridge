@@ -60,6 +60,12 @@ try {
     } | Remove-Item -Force
     Copy-Item -LiteralPath $BridgeExe -Destination (Join-Path $bin 'ZapretTVBridge.exe')
 
+    Copy-Item -LiteralPath (Join-Path $repo 'bridge-rs/src/dashboard/OFL-NunitoSans.txt') -Destination $stage -Force
+    if (!(Test-Path -LiteralPath (Join-Path $bin 'tgwsproxy.exe') -PathType Leaf) -and
+        !(Test-Path -LiteralPath (Join-Path $stage 'tgwsproxy.exe') -PathType Leaf)) {
+        throw 'Missing bundled Telegram WS proxy: tgwsproxy.exe'
+    }
+
     $tools = if (Test-Path -LiteralPath (Join-Path $bin 'winws.exe')) { $bin } else { $stage }
     $required = @('winws.exe', 'WinDivert.dll', 'WinDivert64.sys')
     $required += Get-ChildItem -LiteralPath (Join-Path $stage 'presets') -Filter '*.bat' -File |

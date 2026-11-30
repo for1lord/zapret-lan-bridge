@@ -104,6 +104,56 @@ jobs:
           ../scripts/package-windows.ps1 -BaseZip $base `
             -BridgeExe 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' `
             -OutputZip "../dist/zapret-lan-bridge-v$($Matches[1]).zip"
+      - name: Verify packaged dashboard and default Telegram engine
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem ../dist -File -Filter '*.zip')[0]
+          $dir = Join-Path $env:RUNNER_TEMP ('bridge-bundle-' + [guid]::NewGuid())
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dir
+          $exe = Join-Path $dir 'bin/ZapretTVBridge.exe'
+          $listeners = @(1..3 | ForEach-Object {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $listener
+          })
+          $ports = @($listeners | ForEach-Object { $_.LocalEndpoint.Port })
+          $listeners | ForEach-Object { $_.Stop() }
+          $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$($ports[0])"
+          $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($ports[1])"
+          $env:BRIDGE_TG_ADDR = "127.0.0.1:$($ports[2])"
+          Remove-Item Env:BRIDGE_TG_ENGINE -ErrorAction SilentlyContinue
+          $baseUrl = "http://127.0.0.1:$($ports[0])"
+          try {
+            & $exe --start
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged Bridge did not start' }
+            $status = $null
+            for ($n = 0; $n -lt 24; $n++) {
+              $status = Invoke-RestMethod "$baseUrl/api/status" -TimeoutSec 5
+              if ($status.contours.tg_active) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (!$status.contours.tg_active) { throw 'Packaged Telegram engine did not bind its port' }
+            $tgPid = [int](Get-Content -LiteralPath (Join-Path $dir 'tg_proxy.pid') -Raw)
+            if ((Get-Process -Id $tgPid).ProcessName -ne 'tgwsproxy') { throw 'Expected the bundled Telegram engine in auto mode' }
+            $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
+            $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
+            if ($page.Content -notmatch ('tg://proxy\?[^" ]+&amp;port=' + $ports[2] + '&amp;secret=dd[0-9a-f]{32}')) {
+              throw 'Telegram link is missing from the primary dashboard'
+            }
+            $font = Invoke-WebRequest "$baseUrl/bridge-ui/nunito-cyrillic.woff2" -TimeoutSec 5
+            if ($font.Headers['Content-Type'] -notcontains 'font/woff2') { throw 'Embedded font is not served' }
+          } finally {
+            & $exe --stop
+            foreach ($name in @('tv_proxy.log', 'tg_proxy.log')) {
+              $log = Join-Path $dir $name
+              if (Test-Path -LiteralPath $log) {
+                # Don't emit Telegram secrets or connection links from the helper's startup log.
+                Get-Content -LiteralPath $log | Where-Object { $_ -notmatch '(?i)secret|tg://|t\.me/proxy|[0-9a-f]{32}' }
+              }
+            }
+            Remove-Item -LiteralPath $dir -Recurse -Force
+          }
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
         with:
