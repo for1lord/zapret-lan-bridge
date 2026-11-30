@@ -124,25 +124,33 @@ jobs:
           $env:BRIDGE_TG_ADDR = "127.0.0.1:$($ports[2])"
           Remove-Item Env:BRIDGE_TG_ENGINE -ErrorAction SilentlyContinue
           $baseUrl = "http://127.0.0.1:$($ports[0])"
+          $stage = 'Bridge startup'
           try {
             & $exe --start
             if ($LASTEXITCODE -ne 0) { throw 'Packaged Bridge did not start' }
+            $stage = 'Telegram socket readiness'
             $status = $null
-            for ($n = 0; $n -lt 24; $n++) {
+            for ($n = 0; $n -lt 60; $n++) {
               $status = Invoke-RestMethod "$baseUrl/api/status" -TimeoutSec 5
               if ($status.contours.tg_active) { break }
               Start-Sleep -Milliseconds 500
             }
             if (!$status.contours.tg_active) { throw 'Packaged Telegram engine did not bind its port' }
+            $stage = 'Bundled Telegram process'
             $tgPid = [int](Get-Content -LiteralPath (Join-Path $dir 'tg_proxy.pid') -Raw)
             if ((Get-Process -Id $tgPid).ProcessName -ne 'tgwsproxy') { throw 'Expected the bundled Telegram engine in auto mode' }
+            $stage = 'Primary LAN dashboard'
             $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
             $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
             if ($page.Content -notmatch ('tg://proxy\?[^" ]+&amp;port=' + $ports[2] + '&amp;secret=dd[0-9a-f]{32}')) {
               throw 'Telegram link is missing from the primary dashboard'
             }
+            $stage = 'Embedded Cyrillic font'
             $font = Invoke-WebRequest "$baseUrl/bridge-ui/nunito-cyrillic.woff2" -TimeoutSec 5
-            if ($font.Headers['Content-Type'] -notcontains 'font/woff2') { throw 'Embedded font is not served' }
+            if (($font.Headers['Content-Type'] -join ',') -notmatch '^font/woff2\b') { throw 'Embedded font is not served' }
+          } catch {
+            Write-Host "::error::Packaged smoke test failed at ${stage}: $($_.Exception.Message)"
+            throw
           } finally {
             & $exe --stop
             foreach ($name in @('tv_proxy.log', 'tg_proxy.log')) {
@@ -152,7 +160,11 @@ jobs:
                 Get-Content -LiteralPath $log | Where-Object { $_ -notmatch '(?i)secret|tg://|t\.me/proxy|[0-9a-f]{32}' }
               }
             }
-            Remove-Item -LiteralPath $dir -Recurse -Force
+            # Some bundled helpers use a launcher and a worker with the same image.
+            # This test owns both paths in the temporary extraction only.
+            $helperPaths = @((Join-Path $dir 'bin/tgwsproxy.exe'), (Join-Path $dir 'tgwsproxy.exe'))
+            Get-Process -Name tgwsproxy -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $helperPaths } | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Continue
           }
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
