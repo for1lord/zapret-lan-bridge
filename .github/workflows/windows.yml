@@ -23,7 +23,7 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --locked --release --target x86_64-pc-windows-msvc
-      - name: Test startup with an occupied port, then start and stop
+      - name: Test startup, shutdown and cleanup of a previous installation
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
@@ -46,6 +46,7 @@ jobs:
           $env:BRIDGE_TG_ENGINE = 'builtin'
           $tg.Stop()
           $http.Stop()
+          $legacyPid = $null
           try {
             & $exe --start
             if ($LASTEXITCODE -eq 0) { throw 'Start succeeded with SOCKS5 port occupied' }
@@ -60,7 +61,29 @@ jobs:
             & $exe --stop
             if ($LASTEXITCODE -ne 0) { throw 'Stop failed' }
             if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Stop left a PID file' }
+
+            # Simulate an existing installation without a readable PID file.
+            $again = Reserve-Port
+            $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$($again.LocalEndpoint.Port)"
+            $again.Stop()
+            & $exe --start
+            if ($LASTEXITCODE -ne 0) { throw 'Could not start the previous installation' }
+            $pidFile = Join-Path $dir 'tv_proxy.pid'
+            $legacyPid = [int](Get-Content -LiteralPath $pidFile -Raw)
+            Remove-Item -LiteralPath $pidFile
+            New-Item -ItemType Directory (Join-Path $dir 'presets') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $dir 'service.bat') -Value 'ZapretTVBridge.exe --menu'
+            $managerDir = Join-Path $dir 'new copy'
+            New-Item -ItemType Directory (Join-Path $managerDir 'lists') -Force | Out-Null
+            $managerExe = Join-Path $managerDir 'ZapretTVBridge.exe'
+            Copy-Item -LiteralPath $exe -Destination $managerExe
+            & $managerExe --remove-all
+            if ($LASTEXITCODE -ne 0) { throw 'Removal from the second installation failed' }
+            if (Get-Process -Id $legacyPid -ErrorAction SilentlyContinue) { throw 'Removal left the previous Bridge running' }
           } finally {
+            if ($legacyPid -and (Get-Process -Id $legacyPid -ErrorAction SilentlyContinue)) {
+              Set-Content -LiteralPath (Join-Path $dir 'tv_proxy.pid') -Value $legacyPid
+            }
             $socks.Stop()
             & $exe --stop
             $log = Join-Path $dir 'tv_proxy.log'
@@ -120,5 +143,5 @@ jobs:
             exit 0
           }
           $zip = $zips[0].FullName
-          gh release upload $tag $zip "$zip.sha256" --repo $env:GITHUB_REPOSITORY
+          gh release upload $tag $zip --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Could not attach files to the release draft' }

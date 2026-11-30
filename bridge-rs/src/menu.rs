@@ -732,7 +732,7 @@ pub fn run_interactive_menu(base_dir: &PathBuf) {
         println!();
         println!("  :: УПРАВЛЕНИЕ СЛУЖБАМИ");
         println!("     1. Установить и запустить службы [Выбор стратегии Zapret]");
-        println!("     2. Остановить и удалить службы");
+        println!("     2. Остановить и удалить службы (включая старые копии)");
         println!("     3. Проверить статус и адреса для подключения (ТВ / Смартфон)");
         println!();
         println!("  :: НАСТРОЙКИ");
@@ -1028,6 +1028,104 @@ pub fn cmd_remove_strategy() -> bool {
     true
 }
 
+// A helper name (especially winws.exe) alone does not identify our install.
+// Match the layout and launcher from the project's released packages.
+#[cfg(any(windows, test))]
+fn is_bridge_package_image(image: &Path, expected_name: &str) -> bool {
+    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case(expected_name) {
+        return false;
+    }
+    let Some(dir) = image.parent() else {
+        return false;
+    };
+    let root = if dir
+        .file_name()
+        .and_then(|part| part.to_str())
+        .is_some_and(|part| part.eq_ignore_ascii_case("bin"))
+    {
+        let Some(root) = dir.parent() else {
+            return false;
+        };
+        root
+    } else {
+        dir
+    };
+    if !root.join("lists").is_dir() || !root.join("presets").is_dir() {
+        return false;
+    }
+    // Only inspect the launcher; never execute scripts from another folder.
+    use std::io::Read;
+    let Ok(launcher) = std::fs::File::open(root.join("service.bat")) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    launcher.take(64 * 1024).read_to_end(&mut bytes).is_ok()
+        && String::from_utf8_lossy(&bytes)
+            .to_ascii_lowercase()
+            .contains("zaprettvbridge.exe")
+}
+
+#[cfg(windows)]
+fn stop_package_processes(names: &[&str]) -> bool {
+    let processes = match win32::process_ids_by_name(names) {
+        Ok(processes) => processes,
+        Err(e) => {
+            eprintln!("[!] Не удалось получить список процессов Windows: {e}");
+            return false;
+        }
+    };
+    let mut ok = true;
+    for (pid, name) in processes {
+        if pid == std::process::id() {
+            continue;
+        }
+        let image = match win32::process_image_path(pid) {
+            Ok(Some(image)) => image,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[!] Не удалось проверить путь {name} (PID {pid}); процесс не был остановлен: {e}");
+                ok = false;
+                continue;
+            }
+        };
+        let canonical = match image.canonicalize() {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!(
+                    "[!] Не удалось проверить принадлежность {} (PID {pid}): {e}",
+                    image.display()
+                );
+                ok = false;
+                continue;
+            }
+        };
+        if !is_bridge_package_image(&canonical, &name) {
+            continue;
+        }
+        if win32::kill_owned_process(pid, std::slice::from_ref(&canonical)) {
+            println!(
+                "[+] Остановлен процесс [PID {pid}]: {}",
+                canonical.display()
+            );
+        } else if !matches!(win32::process_image_path(pid), Ok(None)) {
+            eprintln!(
+                "[!] Не удалось остановить {} [PID {pid}].",
+                canonical.display()
+            );
+            ok = false;
+        }
+    }
+    ok
+}
+
+#[cfg(not(windows))]
+fn stop_package_processes(_names: &[&str]) -> bool {
+    true
+}
+
 /// Removes the installation’s services, startup entries, and firewall rules.
 pub fn cmd_remove_all(base_dir: &Path) -> bool {
     if !is_admin() {
@@ -1039,16 +1137,26 @@ pub fn cmd_remove_all(base_dir: &Path) -> bool {
     cleanup_legacy_startup_entries(base_dir);
     let startup_removed = !is_startup_enabled();
     let bridge_stopped = cmd_stop(base_dir);
+    // Stop owners first, so old daemons cannot respawn their Telegram helpers.
+    let copies_stopped = stop_package_processes(&["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"]);
+    let telegram_stopped = stop_package_processes(&["tgwsproxy.exe"]);
     let service_removed = cmd_remove_strategy();
+    // The SCM handles its own instance. This only cleans up a standalone winws
+    // that belonged to an old Bridge package, rather than every Zapret on the PC.
+    let zapret_processes_stopped = service_removed && stop_package_processes(&["winws.exe"]);
     for (name, _) in INBOUND_RULES {
         delete_firewall_rule(name);
     }
     delete_firewall_rule(LEGACY_QUIC_RULE);
-    let ok = startup_removed && bridge_stopped && service_removed;
+    let ok = startup_removed
+        && bridge_stopped
+        && copies_stopped
+        && telegram_stopped
+        && zapret_processes_stopped;
     if ok {
-        println!("[+] Службы остановлены, автозапуск удалён.");
+        println!("[+] Службы и процессы найденных установок остановлены, автозапуск удалён.");
     } else {
-        eprintln!("[!] Не удалось полностью удалить службы или их автозапуск.");
+        eprintln!("[!] Не удалось полностью остановить процессы или удалить службы и автозапуск.");
     }
     ok
 }
@@ -1810,6 +1918,58 @@ pub fn cmd_sync_rules(base_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_cleanup_requires_the_bridge_package_layout() {
+        let temp = std::env::temp_dir().join(format!("ztb_legacy_cleanup_{}", std::process::id()));
+        let legacy = temp.join("old Bridge");
+        let unrelated = temp.join("other zapret distribution");
+        for root in [&legacy, &unrelated] {
+            for folder in ["bin", "lists", "presets"] {
+                std::fs::create_dir_all(root.join(folder)).unwrap();
+            }
+        }
+        std::fs::write(
+            legacy.join("service.bat"),
+            "@echo off\r\nset BRIDGE_EXE=bin\\ZapretTVBridge.exe\r\n",
+        )
+        .unwrap();
+        std::fs::write(unrelated.join("service.bat"), "@echo off\r\nwinws.exe\r\n").unwrap();
+
+        assert!(is_bridge_package_image(
+            &legacy.join("bin/ZapretTVBridge.exe"),
+            "ZapretTVBridge.exe"
+        ));
+        assert!(is_bridge_package_image(
+            &legacy.join("ZapretTVBridge_old.exe"),
+            "ZapretTVBridge_old.exe"
+        ));
+        assert!(is_bridge_package_image(
+            &legacy.join("bin/winws.exe"),
+            "winws.exe"
+        ));
+        assert!(is_bridge_package_image(
+            &legacy.join("bin/TgWsProxy.exe"),
+            "tgwsproxy.exe"
+        ));
+        assert!(!is_bridge_package_image(
+            &unrelated.join("bin/winws.exe"),
+            "winws.exe"
+        ));
+        assert!(!is_bridge_package_image(
+            &unrelated.join("ZapretTVBridge.exe"),
+            "ZapretTVBridge.exe"
+        ));
+        assert!(!is_bridge_package_image(
+            &legacy.join("bin/other.exe"),
+            "ZapretTVBridge.exe"
+        ));
+        assert!(!is_bridge_package_image(
+            &legacy.join("nested/bin/winws.exe"),
+            "winws.exe"
+        ));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]

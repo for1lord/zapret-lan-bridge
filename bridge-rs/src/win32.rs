@@ -53,7 +53,7 @@ impl Default for ProcessEntry32W {
 }
 
 #[cfg(windows)]
-fn snapshot_processes<F>(mut visitor: F)
+fn snapshot_processes<F>(mut visitor: F) -> std::io::Result<()>
 where
     F: FnMut(u32, &str),
 {
@@ -70,26 +70,47 @@ where
 
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == 0 || snap == INVALID_HANDLE_VALUE {
-        return;
+        return Err(std::io::Error::last_os_error());
     }
 
     let mut entry = ProcessEntry32W::default();
-    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
-        loop {
-            let end = entry
-                .sz_exe_file
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.sz_exe_file.len());
-            let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
-            visitor(entry.th32_process_id, &name);
-            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
-                break;
-            }
-        }
+    if unsafe { Process32FirstW(snap, &mut entry) } == 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { CloseHandle(snap) };
+        return Err(error);
     }
+    let result = loop {
+        let end = entry
+            .sz_exe_file
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.sz_exe_file.len());
+        let name = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+        visitor(entry.th32_process_id, &name);
+        if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+            let error = std::io::Error::last_os_error();
+            break if error.raw_os_error() == Some(18) {
+                // ERROR_NO_MORE_FILES
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+    };
 
     unsafe { CloseHandle(snap) };
+    result
+}
+
+#[cfg(windows)]
+pub fn process_ids_by_name(names: &[&str]) -> std::io::Result<Vec<(u32, String)>> {
+    let mut matches = Vec::new();
+    snapshot_processes(|pid, image| {
+        if names.iter().any(|name| name.eq_ignore_ascii_case(image)) {
+            matches.push((pid, image.to_owned()));
+        }
+    })?;
+    Ok(matches)
 }
 
 /// Returns `true` if any running process has the exact executable filename (case-insensitive).
@@ -97,7 +118,7 @@ pub fn is_process_running(exe_name: &str) -> bool {
     #[cfg(windows)]
     {
         let mut found = false;
-        snapshot_processes(|_, name| {
+        let _ = snapshot_processes(|_, name| {
             if !found && name.eq_ignore_ascii_case(exe_name) {
                 found = true;
             }
@@ -116,7 +137,7 @@ pub fn find_running_exes<'a>(candidates: &[&'a str]) -> Vec<&'a str> {
     #[cfg(windows)]
     {
         let mut present = vec![false; candidates.len()];
-        snapshot_processes(|_, name| {
+        let _ = snapshot_processes(|_, name| {
             for (i, cand) in candidates.iter().enumerate() {
                 if !present[i] && name.eq_ignore_ascii_case(cand) {
                     present[i] = true;
@@ -136,29 +157,64 @@ pub fn find_running_exes<'a>(candidates: &[&'a str]) -> Vec<&'a str> {
     }
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn QueryFullProcessImageNameW(handle: isize, flags: u32, name: *mut u16, size: *mut u32)
+        -> i32;
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+    fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+#[cfg(windows)]
+fn query_process_image(handle: isize) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut name = vec![0u16; 32_768];
+    let mut size = name.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&name[..size as usize]).into())
+}
+
+#[cfg(windows)]
+const QUERY_LIMITED: u32 = 0x1000;
+#[cfg(windows)]
+const WAIT_OBJECT_0: u32 = 0;
+
+/// Returns the executable path, or `None` if the process has already exited.
+#[cfg(windows)]
+pub fn process_image_path(pid: u32) -> std::io::Result<Option<std::path::PathBuf>> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    let handle = unsafe { OpenProcess(QUERY_LIMITED | SYNCHRONIZE, 0, pid) };
+    if handle == 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let image = query_process_image(handle);
+    let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+    unsafe { CloseHandle(handle) };
+    if exited {
+        Ok(None)
+    } else {
+        image.map(Some)
+    }
+}
+
 /// A PID is only a hint: validate the full executable path and act on the same
 /// process handle so an exited process cannot be replaced between the check and kill.
 #[cfg(windows)]
 fn with_owned_process(pid: u32, candidates: &[std::path::PathBuf], terminate: bool) -> bool {
-    use std::os::windows::ffi::OsStringExt;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-        fn QueryFullProcessImageNameW(
-            handle: isize,
-            flags: u32,
-            name: *mut u16,
-            size: *mut u32,
-        ) -> i32;
-        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
-        fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
-    }
-    const QUERY_LIMITED: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const TERMINATE: u32 = 0x0001;
-    const WAIT_OBJECT_0: u32 = 0;
     const WAIT_TIMEOUT: u32 = 258;
 
     let access = QUERY_LIMITED | SYNCHRONIZE | if terminate { TERMINATE } else { 0 };
@@ -166,14 +222,11 @@ fn with_owned_process(pid: u32, candidates: &[std::path::PathBuf], terminate: bo
     if handle == 0 {
         return false;
     }
-    let mut name = vec![0u16; 32_768];
-    let mut size = name.len() as u32;
     let ok = (|| {
-        if unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut size) } == 0 {
+        let Ok(image) = query_process_image(handle) else {
             return false;
-        }
-        let image = std::ffi::OsString::from_wide(&name[..size as usize]);
-        if !same_image(std::path::Path::new(&image), candidates) {
+        };
+        if !same_image(&image, candidates) {
             return false;
         }
         if !terminate {
@@ -238,12 +291,6 @@ pub fn kill_pid(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
-            fn TerminateProcess(hProcess: isize, uExitCode: u32) -> i32;
-            fn CloseHandle(hObject: isize) -> i32;
-        }
         const PROCESS_TERMINATE: u32 = 0x0001;
         let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
         if handle == 0 {
@@ -265,7 +312,7 @@ pub fn kill_by_name(exe_name: &str, exclude_pid: Option<u32>) -> usize {
     #[cfg(windows)]
     {
         let mut pids = Vec::new();
-        snapshot_processes(|pid, name| {
+        let _ = snapshot_processes(|pid, name| {
             if Some(pid) != exclude_pid && name.eq_ignore_ascii_case(exe_name) {
                 pids.push(pid);
             }
@@ -766,6 +813,20 @@ mod tests {
         assert!(!process_matches(pid, &[foreign_exe]));
         assert!(!process_matches(0, &[exe.clone()]));
         assert!(!kill_owned_process(pid, &[exe]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_snapshot_and_image_path_identify_the_running_test() {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy();
+        let pid = std::process::id();
+        let found = process_ids_by_name(&[&name]).unwrap();
+        assert!(found.iter().any(|(id, _)| *id == pid));
+        assert!(same_image(
+            &process_image_path(pid).unwrap().unwrap(),
+            &[exe]
+        ));
     }
 
     #[test]
