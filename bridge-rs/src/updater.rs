@@ -114,8 +114,15 @@ pub fn decode_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
             }
             is_chunked = true;
         } else if name.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() { return Err("Duplicate Content-Length".into()); }
-            content_length = Some(value.trim().parse::<usize>().map_err(|_| "Invalid Content-Length")?);
+            if content_length.is_some() {
+                return Err("Duplicate Content-Length".into());
+            }
+            content_length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid Content-Length")?,
+            );
         }
     }
     let body_raw = &raw[header_end + 4..];
@@ -125,12 +132,16 @@ pub fn decode_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         }
         return Ok((status_code, body_raw.to_vec()));
     }
-    if content_length.is_some() { return Err("Ambiguous HTTP response framing".into()); }
+    if content_length.is_some() {
+        return Err("Ambiguous HTTP response framing".into());
+    }
 
     let mut decoded = Vec::new();
     let mut pos = 0usize;
     loop {
-        let rel_crlf = body_raw[pos..].windows(2).position(|w| w == b"\r\n")
+        let rel_crlf = body_raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
             .ok_or("Missing HTTP chunk size or terminator")?;
         let size_line = std::str::from_utf8(&body_raw[pos..pos + rel_crlf])
             .map_err(|_| "Invalid chunk size encoding")?;
@@ -145,7 +156,9 @@ pub fn decode_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
             return Ok((status_code, decoded));
         }
         let end = pos.checked_add(len).ok_or("Invalid chunk length")?;
-        let body = body_raw.get(pos..end).ok_or("Truncated chunked HTTP body")?;
+        let body = body_raw
+            .get(pos..end)
+            .ok_or("Truncated chunked HTTP body")?;
         if body_raw.get(end..end.saturating_add(2)) != Some(b"\r\n") {
             return Err("Missing HTTP chunk delimiter".into());
         }
@@ -157,13 +170,20 @@ pub fn decode_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
 fn stable_tag(tag: &str) -> Option<&str> {
     let version = tag.strip_prefix('v')?;
     let parts: Vec<_> = version.split('.').collect();
-    ((2..=3).contains(&parts.len()) && version.len() <= 32 && parts.iter().all(|part| {
-        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()) && part.parse::<u32>().is_ok()
-    })).then_some(version)
+    ((2..=3).contains(&parts.len())
+        && version.len() <= 32
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        }))
+    .then_some(version)
 }
 
 fn expected_release_url(tag: &str) -> String {
-    format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{REPO_NAME}-{tag}.zip")
+    format!(
+        "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{REPO_NAME}-{tag}.zip"
+    )
 }
 
 fn is_sha256(digest: &str) -> bool {
@@ -182,19 +202,32 @@ pub fn parse_release_json(json_str: &str) -> Result<ReleaseInfo, String> {
         .ok_or_else(|| "Release tag_name missing".to_string())?
         .to_string();
 
-    let version = stable_tag(&tag_name).ok_or("Invalid stable release tag")?.to_string();
+    let version = stable_tag(&tag_name)
+        .ok_or("Invalid stable release tag")?
+        .to_string();
     let html_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag_name}");
     let notes = val["body"].as_str().unwrap_or("").trim().to_string();
     let asset_name = format!("{REPO_NAME}-{tag_name}.zip");
     let download_url = expected_release_url(&tag_name);
-    let asset = val["assets"].as_array().and_then(|assets| assets.iter().find(|asset| {
-        asset["name"].as_str() == Some(asset_name.as_str())
-            && asset["browser_download_url"].as_str() == Some(download_url.as_str())
-    })).ok_or("Expected ZIP asset is missing from GitHub release")?;
-    let asset_size = asset["size"].as_u64().filter(|size| (102400..=512 * 1024 * 1024).contains(size))
+    let asset = val["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets.iter().find(|asset| {
+                asset["name"].as_str() == Some(asset_name.as_str())
+                    && asset["browser_download_url"].as_str() == Some(download_url.as_str())
+            })
+        })
+        .ok_or("Expected ZIP asset is missing from GitHub release")?;
+    let asset_size = asset["size"]
+        .as_u64()
+        .filter(|size| (102400..=512 * 1024 * 1024).contains(size))
         .ok_or("Invalid release ZIP size")?;
-    let asset_sha256 = asset["digest"].as_str().and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| is_sha256(digest)).ok_or("GitHub did not provide a valid release SHA-256; download the ZIP manually")?.to_ascii_lowercase();
+    let asset_sha256 = asset["digest"]
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| is_sha256(digest))
+        .ok_or("GitHub did not provide a valid release SHA-256; download the ZIP manually")?
+        .to_ascii_lowercase();
 
     Ok(ReleaseInfo {
         tag_name,
@@ -349,16 +382,24 @@ pub fn trigger_background_update_check() {
 fn verify_zip_file(path: &Path, size: u64, digest: &str) -> Result<(), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("Archive missing: {e}"))?;
     let actual = file.metadata().map_err(|e| e.to_string())?.len();
-    if actual != size { return Err(format!("Размер ZIP не совпадает: ожидалось {size}, получено {actual}")); }
+    if actual != size {
+        return Err(format!(
+            "Размер ZIP не совпадает: ожидалось {size}, получено {actual}"
+        ));
+    }
     let mut sig = [0u8; 4];
     file.read_exact(&mut sig).map_err(|e| e.to_string())?;
-    if sig != *b"PK\x03\x04" { return Err("Downloaded file is not a ZIP archive".into()); }
+    if sig != *b"PK\x03\x04" {
+        return Err("Downloaded file is not a ZIP archive".into());
+    }
     let mut hasher = Sha256::new();
     hasher.update(sig);
     let mut buffer = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         hasher.update(&buffer[..n]);
     }
     if !hex::encode(hasher.finalize()).eq_ignore_ascii_case(digest) {
@@ -376,12 +417,33 @@ fn download_release_zip(release: &ReleaseInfo, dest: &Path) -> Result<(), String
         return Err("Invalid release metadata".into());
     }
     let success = Command::new("curl.exe")
-        .args(["--disable", "--fail", "--show-error", "--silent", "--location", "--max-redirs", "4",
-            "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "15", "--max-time", "240", "--max-filesize"])
+        .args([
+            "--disable",
+            "--fail",
+            "--show-error",
+            "--silent",
+            "--location",
+            "--max-redirs",
+            "4",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "240",
+            "--max-filesize",
+        ])
         .arg(release.asset_size.to_string())
-        .arg("--output").arg(dest).arg(&release.download_url)
-        .status().map_err(|e| format!("curl.exe недоступен: {e}; скачайте ZIP вручную"))?;
-    if !success.success() { return Err(format!("Не удалось скачать архив: {success}")); }
+        .arg("--output")
+        .arg(dest)
+        .arg(&release.download_url)
+        .status()
+        .map_err(|e| format!("curl.exe недоступен: {e}; скачайте ZIP вручную"))?;
+    if !success.success() {
+        return Err(format!("Не удалось скачать архив: {success}"));
+    }
     verify_zip_file(dest, release.asset_size, &release.asset_sha256)
 }
 
@@ -392,13 +454,33 @@ fn protected_update_dir() -> Result<PathBuf, String> {
     #[repr(C)]
     struct Guid(u32, u16, u16, [u8; 8]);
     #[repr(C)]
-    struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit_handle: i32 }
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
     #[link(name = "shell32")]
-    extern "system" { fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, path: *mut *mut u16) -> i32; }
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: isize,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
     #[link(name = "ole32")]
-    extern "system" { fn CoTaskMemFree(ptr: *mut c_void); }
+    extern "system" {
+        fn CoTaskMemFree(ptr: *mut c_void);
+    }
     #[link(name = "advapi32")]
-    extern "system" { fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, revision: u32, result: *mut *mut c_void, size: *mut u32) -> i32; }
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            result: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateDirectoryW(path: *const u16, attrs: *const SecurityAttributes) -> i32;
@@ -406,9 +488,16 @@ fn protected_update_dir() -> Result<PathBuf, String> {
     }
 
     // ProgramData allows creating a new directory, not modifying another administrator's directory.
-    const PROGRAM_DATA: Guid = Guid(0x62ab5d82, 0xfdc1, 0x4dc3, [0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97]);
+    const PROGRAM_DATA: Guid = Guid(
+        0x62ab5d82,
+        0xfdc1,
+        0x4dc3,
+        [0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97],
+    );
     let mut wide_path = std::ptr::null_mut();
-    if unsafe { SHGetKnownFolderPath(&PROGRAM_DATA, 0, 0, &mut wide_path) } < 0 || wide_path.is_null() {
+    if unsafe { SHGetKnownFolderPath(&PROGRAM_DATA, 0, 0, &mut wide_path) } < 0
+        || wide_path.is_null()
+    {
         return Err("Не удалось найти ProgramData".into());
     }
     let parent = unsafe {
@@ -417,18 +506,45 @@ fn protected_update_dir() -> Result<PathBuf, String> {
         CoTaskMemFree(wide_path.cast());
         PathBuf::from(path)
     };
-    let path = parent.join(format!("ZapretBridge-update-{:032x}", rand::random::<u128>()));
+    let path = parent.join(format!(
+        "ZapretBridge-update-{:032x}",
+        rand::random::<u128>()
+    ));
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let sddl: Vec<u16> = "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)".encode_utf16().chain([0]).collect();
+    let sddl: Vec<u16> = "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let mut descriptor = std::ptr::null_mut();
-    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, std::ptr::null_mut()) } == 0 {
-        return Err(format!("Не удалось задать ACL обновления: {}", std::io::Error::last_os_error()));
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Не удалось задать ACL обновления: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    let attrs = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor, inherit_handle: 0 };
+    let attrs = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor,
+        inherit_handle: 0,
+    };
     let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } != 0;
     let error = std::io::Error::last_os_error();
-    unsafe { LocalFree(descriptor); }
-    if !created { return Err(format!("Не удалось создать защищённую папку обновления: {error}")); }
+    unsafe {
+        LocalFree(descriptor);
+    }
+    if !created {
+        return Err(format!(
+            "Не удалось создать защищённую папку обновления: {error}"
+        ));
+    }
     Ok(path)
 }
 
@@ -661,7 +777,10 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
     let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
     let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
     let strategy_to_apply = if !active_strategy.is_empty() {
-        if !active_strategy.bytes().all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b)) {
+        if !active_strategy
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b))
+        {
             return Err("Недопустимое имя стратегии для автообновления".into());
         }
         Some(active_strategy)
@@ -692,7 +811,8 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x00000010;
         Command::new("cmd.exe")
-            .args(["/c", &script_path.to_string_lossy()])
+            .args(["/d", "/c"])
+            .arg(&script_path)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|e| format!("Failed to launch updater script: {e}"))?;
@@ -749,7 +869,11 @@ mod tests {
         assert_eq!(info.asset_name, "zapret-lan-bridge-v1.20.zip");
         assert_eq!(info.asset_size, 57000000);
         assert_eq!(info.asset_sha256, "a".repeat(64));
-        assert!(parse_release_json(&json.replace("https://github.com/for1lord/", "https://example.org/for1lord/")).is_err());
+        assert!(parse_release_json(&json.replace(
+            "https://github.com/for1lord/",
+            "https://example.org/for1lord/"
+        ))
+        .is_err());
         assert!(parse_release_json(&json.replace("sha256:", "md5:")).is_err());
         assert!(parse_release_json(&json.replace("v1.20", "v1.20-invalid")).is_err());
     }
@@ -768,9 +892,25 @@ mod tests {
     }
 
     #[test]
+    fn zip_verification_requires_both_size_and_digest() {
+        let path =
+            std::env::temp_dir().join(format!("ztb_verify_{:016x}.zip", rand::random::<u64>()));
+        let zip = b"PK\x03\x04fixture";
+        let digest = hex::encode(Sha256::digest(zip));
+        std::fs::write(&path, zip).unwrap();
+        assert!(verify_zip_file(&path, zip.len() as u64, &digest).is_ok());
+        assert!(verify_zip_file(&path, zip.len() as u64 + 1, &digest).is_err());
+        assert!(verify_zip_file(&path, zip.len() as u64, &"0".repeat(64)).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn truncated_http_responses_are_rejected() {
         assert!(decode_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc").is_err());
-        assert!(decode_http_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n").is_err());
+        assert!(decode_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+        )
+        .is_err());
     }
 
     #[test]

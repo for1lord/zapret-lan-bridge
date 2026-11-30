@@ -613,7 +613,8 @@ async fn lookup_public(hostname: &str, allow_local: bool, out: &mut Vec<Candidat
     let (res_cf, res_goog) = race_dns_pair(
         query_dns_tcp("1.1.1.1", hostname),
         query_dns_tcp("8.8.8.8", hostname),
-    ).await;
+    )
+    .await;
     if push_ips(out, res_cf, true, allow_local) | push_ips(out, res_goog, true, allow_local) {
         return;
     }
@@ -624,8 +625,7 @@ async fn lookup_public(hostname: &str, allow_local: bool, out: &mut Vec<Candidat
         query_dns_tcp("77.88.8.2", hostname),
     )
     .await;
-    if push_ips(out, res_ya_dot, false, allow_local)
-        | push_ips(out, res_ya_tcp, true, allow_local)
+    if push_ips(out, res_ya_dot, false, allow_local) | push_ips(out, res_ya_tcp, true, allow_local)
     {
         return;
     }
@@ -666,6 +666,18 @@ async fn resolve_candidates(hostname: &str, allow_local: bool) -> Vec<Candidate>
         if !out.is_empty() {
             return out;
         }
+    }
+
+    // Never send local-only names to public resolvers. The upstream IP policy still applies.
+    let normalized = hostname.trim_end_matches('.').to_ascii_lowercase();
+    if !normalized.contains('.')
+        || [".local", ".lan", ".internal", ".home.arpa"]
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
+    {
+        let mut system = Vec::new();
+        lookup_system(hostname, allow_local, &mut system).await;
+        return select_candidates(Vec::new(), system);
     }
 
     let mut candidates = Vec::new();

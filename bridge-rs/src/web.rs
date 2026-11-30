@@ -618,18 +618,37 @@ async fn rules_list_handler(State(state): State<Arc<WebState>>) -> Response {
 struct WebPeer(std::net::SocketAddr);
 
 fn loopback_host(headers: &HeaderMap) -> bool {
-    headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| {
-            let host = authority.host();
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
+    let mut values = headers.get_all(HOST).iter();
+    let first = values.next().and_then(|value| value.to_str().ok());
+    values.next().is_none()
+        && first
+            .and_then(|value| value.parse::<Authority>().ok())
+            .is_some_and(|authority| {
+                let host = authority.host();
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            })
+}
+
+fn no_cross_origin_write(headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(axum::http::header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    }; // Local CLI clients do not send Origin.
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(host) = headers.get(HOST).and_then(|host| host.to_str().ok()) else {
+        return false;
+    };
+    origin.to_str().is_ok_and(|value| {
+        value
+            .strip_prefix("http://")
+            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+    })
 }
 
 async fn rules_add_handler(
@@ -641,6 +660,7 @@ async fn rules_add_handler(
     // The peer comes from the accepted socket, not from forwarded headers.
     if !peer.is_some_and(|Extension(WebPeer(addr))| addr.ip().is_loopback())
         || !loopback_host(&headers)
+        || !no_cross_origin_write(&headers)
     {
         return (
             StatusCode::FORBIDDEN,
@@ -712,18 +732,34 @@ async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> 
         state.config.proxy_port,
     );
 
-    let trusted = req.extensions().get::<WebPeer>().is_some_and(|peer| peer.0.ip().is_loopback())
+    let trusted = req
+        .extensions()
+        .get::<WebPeer>()
+        .is_some_and(|peer| peer.0.ip().is_loopback())
         && loopback_host(req.headers());
     let default_host = pac::usable_proxy_host(&state.config.default_ip, "127.0.0.1");
-    let host = if trusted { default_host.clone() } else { pac::usable_proxy_host(&host, &default_host) };
+    let host = if trusted {
+        default_host.clone()
+    } else {
+        pac::usable_proxy_host(&host, &default_host)
+    };
     let snap = state.metrics.snapshot();
     let uptime = state.config.start_time.elapsed().as_secs();
     let contours = state.contours_status();
     let secret: &str = if trusted { &state.config.tg_secret } else { "" };
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Html(render_dashboard_html(&host, port, state.config.tg_port, secret, uptime, &snap, &contours)),
-    ).into_response()
+        Html(render_dashboard_html(
+            &host,
+            port,
+            state.config.tg_port,
+            secret,
+            uptime,
+            &snap,
+            &contours,
+        )),
+    )
+        .into_response()
 }
 
 async fn fallback_404() -> (StatusCode, [(&'static str, &'static str); 2], &'static str) {
@@ -746,8 +782,14 @@ pub async fn handle_local_request(
     body_payload: &[u8],
     router: Router,
 ) -> io::Result<()> {
-    let absolute = path.parse::<axum::http::Uri>().ok().filter(|uri| uri.scheme().is_some());
-    let clean_uri = absolute.as_ref().map(|uri| uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/")).unwrap_or(path);
+    let absolute = path
+        .parse::<axum::http::Uri>()
+        .ok()
+        .filter(|uri| uri.scheme().is_some());
+    let clean_uri = absolute
+        .as_ref()
+        .map(|uri| uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/"))
+        .unwrap_or(path);
     let authority = absolute.as_ref().and_then(|uri| uri.authority());
     let mut req_builder = axum::http::Request::builder().method(method).uri(clean_uri);
     if let Ok(peer) = client.peer_addr() {
@@ -883,9 +925,12 @@ fn render_dashboard_html(
 ) -> String {
     let clean_tg_secret = crate::menu::format_telegram_secret(tg_secret);
     let telegram_section = if clean_tg_secret.is_empty() {
-        format!(r#"<div class="section"><div class="section-title">3. Telegram MTProto Proxy</div><p class="info-text">Получите ссылку в пункте 3 меню на ПК со шлюзом или откройте http://127.0.0.1:{proxy_port}/ на этом ПК.</p></div>"#)
+        format!(
+            r#"<div class="section"><div class="section-title">3. Telegram MTProto Proxy</div><p class="info-text">Получите ссылку в пункте 3 меню на ПК со шлюзом или откройте http://127.0.0.1:{proxy_port}/ на этом ПК.</p></div>"#
+        )
     } else {
-        format!(r#"    <!-- Section 3: Telegram MTProto WebSocket -->
+        format!(
+            r#"    <!-- Section 3: Telegram MTProto WebSocket -->
     <div class="section">
       <div class="section-title">3. Telegram MTProto Proxy (1 клик)</div>
       <p class="info-text">Стабильное прямое подключение Telegram без задержек (поддерживает любые аккаунты):</p>
@@ -906,7 +951,9 @@ fn render_dashboard_html(
       </div>
     </div>
 
-"#, tg_secret = clean_tg_secret)
+"#,
+            tg_secret = clean_tg_secret
+        )
     };
 
     let active_contours_count =
@@ -1816,10 +1863,23 @@ mod tests {
         config.tg_secret = format!("ee{}", "01".repeat(15));
         let secret = config.tg_secret.clone();
         let app = create_web_router(Arc::new(ProxyMetrics::new()), config);
-        for (peer, host, allowed) in [("192.168.1.3:12345", "127.0.0.1:8080", false),
-            ("127.0.0.1:12345", "127.0.0.1:8080", true), ("127.0.0.1:12345", "unsafe'hostname.lan", false)] {
-            let response = app.clone().oneshot(Request::builder().uri("/").header(HOST, host)
-                .extension(WebPeer(peer.parse().unwrap())).body(Body::empty()).unwrap()).await.unwrap();
+        for (peer, host, allowed) in [
+            ("192.168.1.3:12345", "127.0.0.1:8080", false),
+            ("127.0.0.1:12345", "127.0.0.1:8080", true),
+            ("127.0.0.1:12345", "unsafe'hostname.lan", false),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .header(HOST, host)
+                        .extension(WebPeer(peer.parse().unwrap()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
             let body = std::str::from_utf8(&body).unwrap();
             assert_eq!(body.contains(&secret), allowed);
@@ -1850,7 +1910,13 @@ mod tests {
                 ))
                 .unwrap()
         };
+        let mut cross_origin = make_post("127.0.0.1:12345", "127.0.0.1:8080");
+        cross_origin.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            "http://other.example".parse().unwrap(),
+        );
         for req in [
+            cross_origin,
             make_post("192.168.1.7:12345", "localhost:8080"),
             make_post("127.0.0.1:12345", "example.test:8080"),
         ] {

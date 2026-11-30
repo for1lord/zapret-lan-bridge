@@ -169,7 +169,11 @@ pub fn format_telegram_secret(raw: &str) -> String {
         return String::new();
     }
     let canonical = raw.to_ascii_lowercase();
-    if canonical.len() == 32 { format!("dd{canonical}") } else { canonical }
+    if canonical.len() == 32 {
+        format!("dd{canonical}")
+    } else {
+        canonical
+    }
 }
 
 /// Fast zero-process Win32 query of the `zapret` service state and active strategy via SCM and Registry.

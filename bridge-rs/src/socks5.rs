@@ -528,7 +528,9 @@ pub async fn run_socks5_accept_loop(
         println!("[SOCKS5] Dedicated listener active on {}", addr);
     }
 
-    let slots = Arc::new(tokio::sync::Semaphore::new(crate::proxy::MAX_PROXY_CONNECTIONS));
+    let slots = Arc::new(tokio::sync::Semaphore::new(
+        crate::proxy::MAX_PROXY_CONNECTIONS,
+    ));
     loop {
         let (stream, _peer_addr) = match listener.accept().await {
             Ok(conn) => conn,

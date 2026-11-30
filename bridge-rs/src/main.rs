@@ -278,11 +278,8 @@ fn spawn_builtin_gateway(
     if !is_daemon {
         println!("[*] Telegram gateway (встроенный, без Python) слушает 0.0.0.0:{tg_port}");
     }
-    let tg_config = zapret_tv_bridge_rs::faketls::TgGatewayConfig::new(
-        tg_addr,
-        tg_secret,
-        tg_masking,
-    );
+    let tg_config =
+        zapret_tv_bridge_rs::faketls::TgGatewayConfig::new(tg_addr, tg_secret, tg_masking);
     tokio::spawn(async move {
         if let Err(e) = zapret_tv_bridge_rs::faketls::run_tg_gateway(tg_config, metrics).await {
             eprintln!("[TgGateway] listener notice on {tg_addr}: {e}");
@@ -392,10 +389,14 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         Err(_) => return Err("BRIDGE_TG_SECRET должен быть ASCII hex".into()),
     };
     let (tg_secret, tg_masking) = zapret_tv_bridge_rs::faketls::parse_secret(&tg_secret_str)
-        .map_err(|e| format!("Некорректный секрет Telegram (tg_secret.txt / BRIDGE_TG_SECRET): {e}"))?;
+        .map_err(|e| {
+            format!("Некорректный секрет Telegram (tg_secret.txt / BRIDGE_TG_SECRET): {e}")
+        })?;
     let tg_masking = match std::env::var("BRIDGE_TG_MASKING") {
         Ok(name) if zapret_tv_bridge_rs::faketls::valid_masking_domain(&name) => Some(name),
-        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => return Err("Некорректный BRIDGE_TG_MASKING".into()),
+        Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("Некорректный BRIDGE_TG_MASKING".into())
+        }
         Err(std::env::VarError::NotPresent) => tg_masking,
     };
 

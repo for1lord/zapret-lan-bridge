@@ -30,7 +30,8 @@ pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -
     let host = usable_proxy_host(proxy_host, "127.0.0.1");
     let lists = base_dir.join("lists");
     let stamp = format!(
-        "{}|{}|{}|{}",
+        "{:?}|{}|{}|{}|{}",
+        lists,
         list_stamp(&lists.join("list-google.txt")),
         list_stamp(&lists.join("list-general-user.txt")),
         list_stamp(&lists.join("list-exclude.txt")),
@@ -171,7 +172,7 @@ fn list_stamp(path: &Path) -> String {
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs().to_string())
+        .map(|d| d.as_nanos().to_string())
         .unwrap_or_else(|| "0".to_string())
 }
 

@@ -84,10 +84,16 @@ pub struct VerifiedClientHello {
 
 /// Validates a masking hostname before it is used for DNS or an HTTP redirect.
 pub fn valid_masking_domain(domain: &str) -> bool {
-    domain.len() <= 253 && domain.split('.').all(|label| {
-        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
-            && label.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    })
+    domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 /// Parses plain hex, `dd` hex, or `ee` hex with a masking hostname.
@@ -453,10 +459,18 @@ impl ReplayWindow {
     fn accept(&mut self, random: [u8; 32], now: std::time::Instant) -> bool {
         // The full validity range of an accepted timestamp (including future-skew).
         const WINDOW: std::time::Duration = std::time::Duration::from_secs(241);
-        while self.expiry.front().is_some_and(|(time, _)| now.duration_since(*time) >= WINDOW) {
-            if let Some((_, old)) = self.expiry.pop_front() { self.seen.remove(&old); }
+        while self
+            .expiry
+            .front()
+            .is_some_and(|(time, _)| now.duration_since(*time) >= WINDOW)
+        {
+            if let Some((_, old)) = self.expiry.pop_front() {
+                self.seen.remove(&old);
+            }
         }
-        if self.seen.len() >= 8192 || !self.seen.insert(random) { return false; }
+        if self.seen.len() >= 8192 || !self.seen.insert(random) {
+            return false;
+        }
         self.expiry.push_back((now, random));
         true
     }
@@ -465,7 +479,9 @@ impl ReplayWindow {
 /// Runs the Telegram FakeTLS Gateway listener on port 1443 (or configured address).
 pub async fn run_tg_gateway(config: TgGatewayConfig, metrics: Arc<ProxyMetrics>) -> io::Result<()> {
     let listener = TcpListener::bind(config.listen_addr).await?;
-    let slots = Arc::new(tokio::sync::Semaphore::new(crate::proxy::MAX_PROXY_CONNECTIONS));
+    let slots = Arc::new(tokio::sync::Semaphore::new(
+        crate::proxy::MAX_PROXY_CONNECTIONS,
+    ));
     let replay = Arc::new(parking_lot::Mutex::new(ReplayWindow::default()));
 
     loop {
@@ -494,9 +510,14 @@ pub async fn run_tg_gateway(config: TgGatewayConfig, metrics: Arc<ProxyMetrics>)
                 return;
             }
             let _guard = metrics_clone.connection_guard();
-            if let Err(e) =
-                handle_inbound_connection(client_stream, remote_addr, config_clone, metrics_clone, replay_guard)
-                    .await
+            if let Err(e) = handle_inbound_connection(
+                client_stream,
+                remote_addr,
+                config_clone,
+                metrics_clone,
+                replay_guard,
+            )
+            .await
             {
                 if crate::logger::verbose_logging_enabled() {
                     eprintln!("[TgGateway] Connection {remote_addr} ended with notice: {e}");
@@ -518,26 +539,42 @@ async fn handle_inbound_connection(
 
     // Read the initial byte with a 10s handshake timeout
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
-    let masking_domain = config.masking_domain.filter(|name| valid_masking_domain(name));
+    let expired = |_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Telegram handshake deadline exceeded",
+        )
+    };
+    let masking_domain = config
+        .masking_domain
+        .filter(|name| valid_masking_domain(name));
     let mut handshake = [0u8; 64];
-    tokio::time::timeout_at(deadline, stream.read_exact(&mut handshake[..1])).await??;
+    tokio::time::timeout_at(deadline, stream.read_exact(&mut handshake[..1]))
+        .await
+        .map_err(expired)??;
     let mut prefix_len = 1;
     let mut tls_record = None;
     if handshake[0] == TLS_RECORD_HANDSHAKE {
-        tokio::time::timeout_at(deadline, stream.read_exact(&mut handshake[1..5])).await??;
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut handshake[1..5]))
+            .await
+            .map_err(expired)??;
         prefix_len = 5;
         let length = u16::from_be_bytes([handshake[3], handshake[4]]) as usize;
         if handshake[1] == 3 && (1..=4).contains(&handshake[2]) && (4..=18432).contains(&length) {
             let mut record = vec![0u8; 5 + length];
             record[..5].copy_from_slice(&handshake[..5]);
-            tokio::time::timeout_at(deadline, stream.read_exact(&mut record[5..])).await??;
+            tokio::time::timeout_at(deadline, stream.read_exact(&mut record[5..]))
+                .await
+                .map_err(expired)??;
             tls_record = Some(record);
         }
     }
 
     if let Some(client_hello) = tls_record {
         match verify_client_hello(&client_hello, &config.secret).filter(|verified| {
-            replay.lock().accept(verified.client_random, std::time::Instant::now())
+            replay
+                .lock()
+                .accept(verified.client_random, std::time::Instant::now())
         }) {
             Some(verified) => {
                 // Cryptographically validated ClientHello: Synthesize ServerHello
@@ -595,7 +632,9 @@ async fn handle_inbound_connection(
         Ok(())
     } else {
         // Plain direct MTProto Obfs2 connection without FakeTLS wrapper (10s timeout)
-        tokio::time::timeout_at(deadline, stream.read_exact(&mut handshake[prefix_len..])).await??;
+        tokio::time::timeout_at(deadline, stream.read_exact(&mut handshake[prefix_len..]))
+            .await
+            .map_err(expired)??;
         crate::mtproto::handle_mtproto_stream(
             stream,
             handshake,
@@ -644,10 +683,18 @@ mod tests {
         for prefix in ["dd", "ee"] {
             let secret = format!("{prefix}{}", "01".repeat(15));
             assert_eq!(hex::encode(parse_secret(&secret).unwrap().0), secret);
-            assert_eq!(crate::menu::format_telegram_secret(&secret), format!("dd{secret}"));
+            assert_eq!(
+                crate::menu::format_telegram_secret(&secret),
+                format!("dd{secret}")
+            );
         }
         assert!(parse_secret(&format!("ee{}ж", "1".repeat(31))).is_err());
-        assert!(parse_secret(&format!("ee{}{}", "01".repeat(16), hex::encode("host\r\ninvalid"))).is_err());
+        assert!(parse_secret(&format!(
+            "ee{}{}",
+            "01".repeat(16),
+            hex::encode("host\r\ninvalid")
+        ))
+        .is_err());
         assert!(!valid_masking_domain("bad-.test"));
     }
 

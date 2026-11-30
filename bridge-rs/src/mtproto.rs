@@ -556,10 +556,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawWebSocket<S> {
             if total_read >= 4 && &header_buf[total_read - 4..total_read] == b"\r\n\r\n" {
                 let mut headers = [httparse::EMPTY_HEADER; 64];
                 let mut response = httparse::Response::new(&mut headers);
-                if response.parse(&header_buf[..total_read]).is_ok_and(|status| status.is_complete()) {
-                    let mut accepts = response.headers.iter().filter(|header| header.name.eq_ignore_ascii_case("Sec-WebSocket-Accept"));
+                if response
+                    .parse(&header_buf[..total_read])
+                    .is_ok_and(|status| status.is_complete())
+                {
+                    let mut accepts = response
+                        .headers
+                        .iter()
+                        .filter(|header| header.name.eq_ignore_ascii_case("Sec-WebSocket-Accept"));
                     status_ok = response.code == Some(101)
-                        && accepts.next().and_then(|header| std::str::from_utf8(header.value).ok()).is_some_and(|value| value.trim() == expected_accept)
+                        && accepts
+                            .next()
+                            .and_then(|header| std::str::from_utf8(header.value).ok())
+                            .is_some_and(|value| value.trim() == expected_accept)
                         && accepts.next().is_none();
                 }
                 break;
@@ -885,7 +894,10 @@ where
     };
 
     if !matches!(parsed.dc_id, 1..=5 | 203) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Unknown MTProto data center"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unknown MTProto data center",
+        ));
     }
 
     let codec = ProtoCodec::from_tag(&parsed.proto_tag).ok_or_else(|| {
