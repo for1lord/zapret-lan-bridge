@@ -219,6 +219,7 @@ fn print_help() {
     println!("  BRIDGE_TG_PORT     Telegram Gateway port (default: 1443)");
     println!("  BRIDGE_TG_SECRET   Hex secret (32, 34 with 'dd', or 34+domain with 'ee')");
     println!("  BRIDGE_TG_ENGINE   auto (default), builtin, or external");
+    println!("  BRIDGE_TG_MEDIA_H2 Set to 1 to re-enable HTTP/2 media in the external engine");
     println!("  BRIDGE_TG_CF_PROXY Optional Cloudflare domain or *.workers.dev fallback");
     println!("  BRIDGE_TLS_SPLIT   auto (default), always, or off (ClientHello fragmentation)");
 }
@@ -289,11 +290,16 @@ fn spawn_builtin_gateway(
     })
 }
 
+fn tgws_media_h2_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
 fn spawn_tgws_exe(
     exe: &std::path::Path,
     addr: SocketAddr,
     secret: &str,
     base: &std::path::Path,
+    media_h2: bool,
 ) -> std::io::Result<std::process::Child> {
     let mut cmd = std::process::Command::new(exe);
     cmd.args([
@@ -306,6 +312,10 @@ fn spawn_tgws_exe(
     ]);
     for dc in TG_DC_ENDPOINTS {
         cmd.arg("--dc-ip").arg(dc);
+    }
+    // The H2 media fallback can return HTTP 404 even while WebSocket media works.
+    if !media_h2 {
+        cmd.arg("--no-h2");
     }
     let log = base.join("tg_proxy.log");
     if let Some(path) = log.to_str() {
@@ -498,6 +508,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         .find(|p| p.is_file());
 
     let engine = selected_tg_engine();
+    let media_h2 = tgws_media_h2_enabled(std::env::var("BRIDGE_TG_MEDIA_H2").ok().as_deref());
     let prefer_exe = engine != TgEngine::Builtin && tg_masking.is_none();
     if engine == TgEngine::External && !prefer_exe {
         logger::append_daemon_log(
@@ -528,7 +539,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         }
         tokio::spawn(std::future::pending::<Result<(), std::io::Error>>())
     } else if let Some(exe_path) = standalone_tg_exe.filter(|_| prefer_exe) {
-        match spawn_tgws_exe(&exe_path, tg_addr, &tg_process_secret, &base_dir) {
+        match spawn_tgws_exe(&exe_path, tg_addr, &tg_process_secret, &base_dir, media_h2) {
             Ok(child) => {
                 let c_pid = child.id();
                 let _ = std::fs::write(&tg_pid_file, c_pid.to_string());
@@ -574,7 +585,9 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
                                 }
                                 eprintln!("[TgWsProxy] process stopped ({other:?}). Restarting in 3s; HTTP proxy stays up");
                                 tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-                                match spawn_tgws_exe(&exe_bg, tg_addr, &secret_bg, &base_bg) {
+                                match spawn_tgws_exe(
+                                    &exe_bg, tg_addr, &secret_bg, &base_bg, media_h2,
+                                ) {
                                     Ok(next) => {
                                         let _ =
                                             std::fs::write(&pid_file_copy, next.id().to_string());
@@ -709,4 +722,17 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         println!("[*] Служба остановлена.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tgws_media_h2_enabled;
+
+    #[test]
+    fn external_media_h2_is_opt_in() {
+        for setting in [None, Some(""), Some("0"), Some("typo")] {
+            assert!(!tgws_media_h2_enabled(setting));
+        }
+        assert!(tgws_media_h2_enabled(Some("1")));
+    }
 }

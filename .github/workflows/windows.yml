@@ -123,6 +123,7 @@ jobs:
           $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($ports[1])"
           $env:BRIDGE_TG_ADDR = "127.0.0.1:$($ports[2])"
           Remove-Item Env:BRIDGE_TG_ENGINE -ErrorAction SilentlyContinue
+          Remove-Item Env:BRIDGE_TG_MEDIA_H2 -ErrorAction SilentlyContinue
           $baseUrl = "http://127.0.0.1:$($ports[0])"
           $stage = 'Bridge startup'
           try {
@@ -139,6 +140,18 @@ jobs:
             $stage = 'Bundled Telegram process'
             $tgPid = [int](Get-Content -LiteralPath (Join-Path $dir 'tg_proxy.pid') -Raw)
             if ((Get-Process -Id $tgPid).ProcessName -ne 'tgwsproxy') { throw 'Expected the bundled Telegram engine in auto mode' }
+            $stage = 'Telegram media H2 default'
+            $helperLog = Join-Path $dir 'tg_proxy.log'
+            $h2Disabled = $false
+            for ($n = 0; $n -lt 20; $n++) {
+              if ((Test-Path -LiteralPath $helperLog) -and
+                  (Select-String -LiteralPath $helperLog -Pattern 'CF H2 media:\s+disabled\b' -Quiet)) {
+                $h2Disabled = $true
+                break
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if (!$h2Disabled) { throw 'Bundled helper did not report that HTTP/2 media is disabled' }
             $stage = 'Primary LAN dashboard'
             $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
             $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
