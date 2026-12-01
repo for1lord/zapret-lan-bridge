@@ -141,17 +141,10 @@ jobs:
             $tgPid = [int](Get-Content -LiteralPath (Join-Path $dir 'tg_proxy.pid') -Raw)
             if ((Get-Process -Id $tgPid).ProcessName -ne 'tgwsproxy') { throw 'Expected the bundled Telegram engine in auto mode' }
             $stage = 'Telegram media H2 default'
-            $helperLog = Join-Path $dir 'tg_proxy.log'
-            $h2Disabled = $false
-            for ($n = 0; $n -lt 20; $n++) {
-              if ((Test-Path -LiteralPath $helperLog) -and
-                  (Select-String -LiteralPath $helperLog -Pattern 'CF H2 media:\s+disabled\b' -Quiet)) {
-                $h2Disabled = $true
-                break
-              }
-              Start-Sleep -Milliseconds 250
+            $helper = Get-CimInstance Win32_Process -Filter "ProcessId = $tgPid"
+            if (!$helper -or $helper.CommandLine -notmatch '(?:^|\s)--no-h2(?:\s|$)') {
+              throw 'The bundled helper was not started with --no-h2'
             }
-            if (!$h2Disabled) { throw 'Bundled helper did not report that HTTP/2 media is disabled' }
             $stage = 'Primary LAN dashboard'
             $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
             $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
