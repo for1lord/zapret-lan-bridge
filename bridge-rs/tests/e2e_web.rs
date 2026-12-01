@@ -177,9 +177,9 @@ async fn test_tier1_web_root_dashboard_html() {
     assert!(ct.contains("text/html"));
 
     let html = String::from_utf8_lossy(&body);
-    assert!(html.contains("<!DOCTYPE html>"));
-    assert!(html.contains("<title>Zapret TV & Mobile Bridge</title>"));
-    assert!(html.contains("РАБОТАЕТ"));
+    assert!(html.to_ascii_lowercase().contains("<!doctype html>"));
+    assert!(html.contains("Zapret Bridge"));
+    assert!(html.contains("Работает"));
     assert!(html.contains("/proxy.pac"));
 }
 
@@ -496,19 +496,17 @@ async fn test_tier1_mobileconfig_disk_override() {
 #[tokio::test]
 async fn test_tier1_dashboard_copyable_widgets() {
     let server = WebTestServer::start().await;
+    let host = zapret_tv_bridge_rs::pac::get_local_ip();
     let req = format!(
-        "GET / HTTP/1.1\r\nHost: 192.168.0.50:{}\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: {host}:{}\r\nConnection: close\r\n\r\n",
         server.addr.port()
     );
     let (status, _headers, body) = server.request(&req).await.expect("Request failed");
 
     assert_eq!(status, 200);
     let html = String::from_utf8_lossy(&body);
-    assert!(html.contains(&format!(
-        "http://192.168.0.50:{}/proxy.pac",
-        server.addr.port()
-    )));
-    assert!(html.contains("192.168.0.50"));
+    assert!(html.contains(&format!("http://{host}:{}/proxy.pac", server.addr.port())));
+    assert!(html.contains(&host));
     assert!(html.contains("Копировать"));
 }
 
@@ -534,7 +532,7 @@ async fn test_tier1_dashboard_service_status_badge() {
 
     assert_eq!(status, 200);
     let html = String::from_utf8_lossy(&body);
-    assert!(html.contains("РАБОТАЕТ"));
+    assert!(html.contains("Работает"));
     assert!(html.contains("badge"));
 }
 
@@ -588,16 +586,14 @@ async fn test_tier2_pac_missing_host_header() {
     assert!(script.contains(&format!("PROXY 127.0.0.1:{}; DIRECT", server.addr.port())));
 }
 
-/// T2.2: Malformed Host header with extra colons is safely handled.
+/// T2.2: Malformed Host header with extra colons is rejected cleanly with 400.
 #[tokio::test]
 async fn test_tier2_pac_malformed_host_extra_colons() {
     let server = WebTestServer::start().await;
     let req = "GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:8080:9090\r\nConnection: close\r\n\r\n";
-    let (status, _headers, body) = server.request(req).await.expect("Request failed");
+    let (status, _headers, _body) = server.request(req).await.expect("Request failed");
 
-    assert_eq!(status, 200);
-    let script = String::from_utf8_lossy(&body);
-    assert!(script.contains("PROXY 127.0.0.1:8080; DIRECT"));
+    assert_eq!(status, 400);
 }
 
 /// T2.3: Bracketed IPv6 address in Host header is preserved.

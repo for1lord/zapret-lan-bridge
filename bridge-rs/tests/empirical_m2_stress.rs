@@ -615,7 +615,9 @@ fn test_empirical_8_thread_concurrency_stress_with_auto_add() {
 
     let start = Instant::now();
     while start.elapsed() < std::time::Duration::from_millis(1500) {
-        if read_queries_completed.load(Ordering::Relaxed) >= 800_000 {
+        if start.elapsed() >= std::time::Duration::from_millis(250)
+            && read_queries_completed.load(Ordering::Relaxed) >= 800_000
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

@@ -721,6 +721,8 @@ pub fn build_update_batch_script(
          if not exist \"%OLD_EXE%\" set \"OLD_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
          \"%OLD_EXE%\" --startup-disable || goto :update_failed\r\n\
          \"%OLD_EXE%\" --stop-service || goto :update_failed\r\n\
+         sc stop WinDivert >nul 2>&1\r\n\
+         sc stop WinDivert14 >nul 2>&1\r\n\
          \"%OLD_EXE%\" --stop || goto :update_failed\r\n\
          \"%OLD_EXE%\" --stop-update-processes || goto :update_failed\r\n\
          echo [*] Копирование файлов новой версии...\r\n\

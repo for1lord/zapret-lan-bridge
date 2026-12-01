@@ -230,7 +230,8 @@ pub async fn handle_http_stream_with_web(
                 }
 
                 if offset > MAX_HEADER_SIZE {
-                    send_http_error(&mut client, "431 Request Header Fields Too Large").await?;
+                    let _ = send_http_431_and_drain(&mut client).await;
+                    metrics.inc_errors();
                     return Ok(());
                 }
                 if !is_connect {
@@ -292,10 +293,7 @@ pub async fn handle_http_stream_with_web(
             Ok(httparse::Status::Partial) => {
                 if header_buf.len() >= MAX_HEADER_SIZE {
                     eprintln!("[Proxy] HTTP header size exceeded from {_peer_addr} ({} bytes)", header_buf.len());
-                    let _ = client
-                        .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                    let _ = client.flush().await;
+                    let _ = send_http_431_and_drain(&mut client).await;
                     metrics.inc_errors();
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -328,6 +326,19 @@ async fn send_http_error(client: &mut TcpStream, status: &str) -> io::Result<()>
                 .as_bytes(),
         )
         .await
+}
+
+async fn send_http_431_and_drain(client: &mut TcpStream) -> io::Result<()> {
+    send_http_error(client, "431 Request Header Fields Too Large").await?;
+    let _ = client.flush().await;
+    // Drain unread in-flight bytes briefly so Windows does not send TCP RST before the client reads 431.
+    let mut drain_buf = [0u8; 4096];
+    while let Ok(Ok(n)) = timeout(Duration::from_millis(50), client.read(&mut drain_buf)).await {
+        if n == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn request_content_length(headers: &[httparse::Header<'_>]) -> io::Result<u64> {
@@ -830,36 +841,6 @@ pub(crate) async fn relay_bidirectional_with_split(
             Err(e)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn relay_bidirectional(
-    client: TcpStream,
-    remote: TcpStream,
-    host: &str,
-    remote_ip: std::net::IpAddr,
-    confirm_cache: bool,
-    up_buf: usize,
-    down_buf: usize,
-    label: &str,
-    target: &str,
-    metrics: Arc<ProxyMetrics>,
-) -> io::Result<()> {
-    relay_bidirectional_with_split(
-        client,
-        remote,
-        host,
-        remote_ip,
-        confirm_cache,
-        up_buf,
-        down_buf,
-        label,
-        target,
-        &[],
-        false,
-        metrics,
-    )
-    .await
 }
 
 /// Handles local HTTP diagnostic routes via the embedded Axum web engine.

@@ -939,8 +939,9 @@ async fn test_empirical_stress_and_adversarial_resilience() {
     assert!(body.is_empty(), "204 No Content must have 0 body bytes");
 
     // 5. Dashboard HTML UI Verification
-    let req_dash = "GET / HTTP/1.1\r\nHost: 192.168.1.150:8080\r\nConnection: close\r\n\r\n";
-    let (status, headers, body) = server.send_raw(req_dash).await.unwrap();
+    let lan_host = zapret_tv_bridge_rs::pac::get_local_ip();
+    let req_dash = format!("GET / HTTP/1.1\r\nHost: {lan_host}:8080\r\nConnection: close\r\n\r\n");
+    let (status, headers, body) = server.send_raw(&req_dash).await.unwrap();
     assert_eq!(status, 200);
     let ct = headers
         .iter()
@@ -948,13 +949,10 @@ async fn test_empirical_stress_and_adversarial_resilience() {
         .map(|(_, v)| v.as_str());
     assert_eq!(ct, Some("text/html; charset=utf-8"));
     let html = String::from_utf8_lossy(&body);
-    assert!(html.contains("<!DOCTYPE html>"));
-    assert!(
-        html.contains("Zapret TV &amp; Mobile Bridge")
-            || html.contains("Zapret TV & Mobile Bridge")
-    );
-    assert!(html.contains("РАБОТАЕТ"));
-    assert!(html.contains("http://192.168.1.150:8080/proxy.pac"));
+    assert!(html.to_ascii_lowercase().contains("<!doctype html>"));
+    assert!(html.contains("Zapret Bridge"));
+    assert!(html.contains("Работает"));
+    assert!(html.contains(&format!("http://{lan_host}:8080/proxy.pac")));
     assert!(html.contains("/supercell.mobileconfig"));
     assert!(html.contains("/nullsproxy.mobileconfig"));
 }

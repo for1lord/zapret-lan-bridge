@@ -352,12 +352,28 @@ fn wait_for_zapret(running: bool) -> bool {
     })
 }
 
+/// Unloads WinDivert kernel drivers best-effort so `WinDivert64.sys` is unlocked for deletion/updates.
+fn unload_windivert_drivers() {
+    for drv in ["WinDivert", "WinDivert14"] {
+        let _ = win32::service_stop(drv);
+        let _ = win32::service_delete(drv);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+}
+
 pub fn stop_zapret_service_gracefully() -> bool {
     match win32::service_state("zapret") {
-        Ok(None | Some(1)) => true,
+        Ok(None | Some(1)) => {
+            unload_windivert_drivers();
+            true
+        }
         Ok(Some(_)) => {
             let _ = win32::service_stop("zapret");
-            wait_for_zapret(false)
+            let stopped = wait_for_zapret(false);
+            if stopped {
+                unload_windivert_drivers();
+            }
+            stopped
         }
         Err(_) => false,
     }
@@ -1216,13 +1232,48 @@ pub fn cmd_start(base_dir: &Path) -> bool {
     false
 }
 
-/// Stops only the processes recorded by this installation.
+#[cfg(windows)]
+fn stop_dir_processes(base_dir: &Path, names: &[&str], err_label: &str) -> bool {
+    let candidates: Vec<_> = names
+        .iter()
+        .flat_map(|name| [base_dir.join(name), base_dir.join("bin").join(name)])
+        .collect();
+    let processes = match win32::process_ids_by_name(names) {
+        Ok(processes) => processes,
+        Err(error) => {
+            eprintln!("[!] Не удалось получить список процессов Windows: {error}");
+            return false;
+        }
+    };
+    for (pid, _) in processes {
+        if pid != std::process::id()
+            && win32::process_matches(pid, &candidates)
+            && !win32::kill_owned_process(pid, &candidates)
+            && win32::process_matches(pid, &candidates)
+        {
+            eprintln!("[!] {err_label} [PID {pid}].");
+            return false;
+        }
+    }
+    true
+}
+
+/// Stops only the processes owned by this installation.
 pub fn cmd_stop(base_dir: &Path) -> bool {
     if !stop_recorded_process(&base_dir.join("tv_proxy.pid"), &bridge_candidates()) {
         return false;
     }
-    let tg_stopped =
+    let mut tg_stopped =
         stop_recorded_process(&base_dir.join("tg_proxy.pid"), &tg_exe_candidates(base_dir));
+    // PyInstaller onefile spawns a child worker with the same image name; kill any owned workers too.
+    #[cfg(windows)]
+    {
+        tg_stopped &= stop_dir_processes(
+            base_dir,
+            &["tgwsproxy.exe"],
+            "Не удалось остановить дочерний процесс tgwsproxy",
+        );
+    }
     let _ = std::fs::remove_file(base_dir.join("tv_proxy.ip"));
     if tg_stopped {
         println!("[+] Zapret TV Bridge остановлен.");
@@ -1240,26 +1291,8 @@ pub fn cmd_stop_update_processes(base_dir: &Path) -> bool {
             &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"][..],
             &["tgwsproxy.exe", "winws.exe"][..],
         ] {
-            let candidates: Vec<_> = names
-                .iter()
-                .flat_map(|name| [base_dir.join(name), base_dir.join("bin").join(name)])
-                .collect();
-            let processes = match win32::process_ids_by_name(names) {
-                Ok(processes) => processes,
-                Err(error) => {
-                    eprintln!("[!] Не удалось получить список процессов Windows: {error}");
-                    return false;
-                }
-            };
-            for (pid, _) in processes {
-                if pid != std::process::id()
-                    && win32::process_matches(pid, &candidates)
-                    && !win32::kill_owned_process(pid, &candidates)
-                    && win32::process_matches(pid, &candidates)
-                {
-                    eprintln!("[!] Не удалось остановить процесс в папке обновления [PID {pid}].");
-                    return false;
-                }
+            if !stop_dir_processes(base_dir, names, "Не удалось остановить процесс в папке обновления") {
+                return false;
             }
         }
         true
