@@ -1230,6 +1230,47 @@ pub fn cmd_stop(base_dir: &Path) -> bool {
     tg_stopped
 }
 
+/// Stop untracked copies/children that can lock files in this update destination.
+/// The updater has already stopped SCM and disabled autostart. Unlike remove-all,
+/// this operation never stops executables from other installations.
+pub fn cmd_stop_update_processes(base_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        for names in [
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"][..],
+            &["tgwsproxy.exe", "winws.exe"][..],
+        ] {
+            let candidates: Vec<_> = names
+                .iter()
+                .flat_map(|name| [base_dir.join(name), base_dir.join("bin").join(name)])
+                .collect();
+            let processes = match win32::process_ids_by_name(names) {
+                Ok(processes) => processes,
+                Err(error) => {
+                    eprintln!("[!] Не удалось получить список процессов Windows: {error}");
+                    return false;
+                }
+            };
+            for (pid, _) in processes {
+                if pid != std::process::id()
+                    && win32::process_matches(pid, &candidates)
+                    && !win32::kill_owned_process(pid, &candidates)
+                    && win32::process_matches(pid, &candidates)
+                {
+                    eprintln!("[!] Не удалось остановить процесс в папке обновления [PID {pid}].");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = base_dir;
+        false
+    }
+}
+
 /// Restarts the bridge background daemon and refreshes services.
 pub fn cmd_restart(base_dir: &Path) -> bool {
     println!("[*] Перезапуск сервисов...");

@@ -33,6 +33,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--stop") {
         return command_result(menu::cmd_stop(&base_dir));
     }
+    if args.iter().any(|a| a == "--stop-update-processes") {
+        return command_result(menu::cmd_stop_update_processes(&base_dir));
+    }
     if args.iter().any(|a| a == "--restart") {
         return command_result(menu::cmd_restart(&base_dir));
     }

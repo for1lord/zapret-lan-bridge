@@ -722,8 +722,10 @@ pub fn build_update_batch_script(
          \"%OLD_EXE%\" --startup-disable || goto :update_failed\r\n\
          \"%OLD_EXE%\" --stop-service || goto :update_failed\r\n\
          \"%OLD_EXE%\" --stop || goto :update_failed\r\n\
+         \"%OLD_EXE%\" --stop-update-processes || goto :update_failed\r\n\
          echo [*] Копирование файлов новой версии...\r\n\
-         xcopy \"{stage_s}\\*\" \"{target_s}\" /E /Y /I /Q || goto :update_failed\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:3 /W:2 /FP /NP\r\n\
+         if errorlevel 8 goto :update_failed\r\n\
          set \"NEW_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%NEW_EXE%\" set \"NEW_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
          {strategy_line}\
@@ -738,6 +740,8 @@ pub fn build_update_batch_script(
          exit /b 0\r\n\
          :update_failed\r\n\
          echo [!] Обновление не завершено. Проверьте ошибки выше. Архив и распакованные файлы сохранены.\r\n\
+         echo [!] Если файл занят, закройте процессы этой установки или распакуйте ZIP в новую папку.\r\n\
+         echo [!] Папка подготовленных файлов: \"{stage_s}\"\r\n\
          pause\r\n\
          exit /b 1\r\n"
     )
@@ -932,9 +936,17 @@ mod tests {
         assert!(script.contains("--install-strategy \"general (ALT12)\" || goto :update_failed"));
         assert!(script.contains("--startup-enable || goto :update_failed"));
         assert!(script.contains("--start || goto :update_failed"));
-        assert!(script.contains("/E /Y /I /Q || goto :update_failed"));
+        assert!(script.contains("--stop-update-processes || goto :update_failed"));
+        assert!(script.contains("/E /IS /IT /XJ /R:3 /W:2 /FP /NP"));
+        assert!(script.contains("if errorlevel 8 goto :update_failed"));
         assert!(script.contains(":update_failed\r\n"));
-        assert!(script.find("--stop-service").unwrap() < script.find("xcopy").unwrap());
+        assert!(
+            script.find("--stop-service").unwrap()
+                < script.find("--stop-update-processes").unwrap()
+        );
+        assert!(
+            script.find("--stop-update-processes").unwrap() < script.find("robocopy.exe").unwrap()
+        );
     }
 
     #[test]

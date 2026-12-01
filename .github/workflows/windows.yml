@@ -154,6 +154,26 @@ jobs:
             $stage = 'Embedded Cyrillic font'
             $font = Invoke-WebRequest "$baseUrl/bridge-ui/nunito-cyrillic.woff2" -TimeoutSec 5
             if (($font.Headers['Content-Type'] -join ',') -notmatch '^font/woff2\b') { throw 'Embedded font is not served' }
+            $stage = 'Update process cleanup without PID files'
+            $bridgePidFile = Join-Path $dir 'tv_proxy.pid'
+            $bridgePid = [int](Get-Content -LiteralPath $bridgePidFile -Raw)
+            $tgPidFile = Join-Path $dir 'tg_proxy.pid'
+            Remove-Item -LiteralPath $bridgePidFile, $tgPidFile
+            $otherDir = Join-Path $dir 'unrelated folder'
+            New-Item -ItemType Directory -Path $otherDir | Out-Null
+            $otherExe = Join-Path $otherDir 'tgwsproxy.exe'
+            Copy-Item (Join-Path $env:SystemRoot 'System32/ping.exe') -Destination $otherExe
+            $otherProcess = Start-Process -FilePath $otherExe -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -PassThru
+            try {
+              & $exe --stop-update-processes
+              if ($LASTEXITCODE -ne 0) { throw 'Update process cleanup failed' }
+              if (Get-Process -Id $bridgePid, $tgPid -ErrorAction SilentlyContinue) { throw 'A Bridge process was left running' }
+              if (!(Get-Process -Id $otherProcess.Id -ErrorAction SilentlyContinue)) { throw 'Update stopped an unrelated process' }
+            } finally {
+              if (!$otherProcess.HasExited) { $otherProcess.Kill(); $otherProcess.WaitForExit() }
+              if (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue) { Set-Content -LiteralPath $bridgePidFile -Value $bridgePid }
+              if (Get-Process -Id $tgPid -ErrorAction SilentlyContinue) { Set-Content -LiteralPath $tgPidFile -Value $tgPid }
+            }
           } catch {
             Write-Host "::error::Packaged smoke test failed at ${stage}: $($_.Exception.Message)"
             throw
