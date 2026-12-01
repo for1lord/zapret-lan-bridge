@@ -284,6 +284,27 @@ pub fn kill_owned_process(pid: u32, candidates: &[std::path::PathBuf]) -> bool {
     }
 }
 
+/// Detaches a standalone console window created solely for a daemon process (`--daemon`).
+/// Does nothing when launched with `CREATE_NO_WINDOW` or inside a shared interactive terminal.
+pub fn detach_daemon_console() {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> isize;
+            fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;
+            fn FreeConsole() -> i32;
+        }
+        if unsafe { GetConsoleWindow() } == 0 {
+            return;
+        }
+        let mut pids = [0u32; 2];
+        if unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) } <= 1 {
+            unsafe { FreeConsole() };
+        }
+    }
+}
+
 /// Terminates a single process by PID via `TerminateProcess`.
 pub fn kill_pid(pid: u32) -> bool {
     if pid == 0 {

@@ -1258,22 +1258,27 @@ fn stop_dir_processes(base_dir: &Path, names: &[&str], err_label: &str) -> bool 
     true
 }
 
-/// Stops only the processes owned by this installation.
-pub fn cmd_stop(base_dir: &Path) -> bool {
-    if !stop_recorded_process(&base_dir.join("tv_proxy.pid"), &bridge_candidates()) {
-        return false;
-    }
-    let mut tg_stopped =
+/// Stops any `tgwsproxy.exe` launcher and worker processes belonging to `base_dir`.
+pub fn stop_tg_processes(base_dir: &Path) -> bool {
+    let mut stopped =
         stop_recorded_process(&base_dir.join("tg_proxy.pid"), &tg_exe_candidates(base_dir));
-    // PyInstaller onefile spawns a child worker with the same image name; kill any owned workers too.
     #[cfg(windows)]
     {
-        tg_stopped &= stop_dir_processes(
+        stopped &= stop_dir_processes(
             base_dir,
             &["tgwsproxy.exe"],
             "Не удалось остановить дочерний процесс tgwsproxy",
         );
     }
+    stopped
+}
+
+/// Stops only the processes owned by this installation.
+pub fn cmd_stop(base_dir: &Path) -> bool {
+    if !stop_recorded_process(&base_dir.join("tv_proxy.pid"), &bridge_candidates()) {
+        return false;
+    }
+    let tg_stopped = stop_tg_processes(base_dir);
     let _ = std::fs::remove_file(base_dir.join("tv_proxy.ip"));
     if tg_stopped {
         println!("[+] Zapret TV Bridge остановлен.");
@@ -1397,7 +1402,7 @@ pub fn cmd_toggle_startup(base_dir: &Path) {
     cmd_startup(!enabled, base_dir);
 }
 
-/// Schedules the executable directly; no VBScript/WSH or WMI is required.
+/// Configures silent Admin-VBS Windows logon autostart for Zapret service and Bridge daemon.
 pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
     if !cfg!(windows) || !is_admin() {
         eprintln!("[!] Для настройки автозапуска нужна Windows и права администратора.");
@@ -1414,11 +1419,55 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
         return ok;
     }
 
+    let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    if local_appdata.trim().is_empty() {
+        eprintln!("[!] Не найден каталог LOCALAPPDATA для скрипта автозапуска.");
+        return false;
+    }
+    let target_dir = PathBuf::from(&local_appdata).join("ZapretTVBridge");
+    if let Err(e) = std::fs::create_dir_all(&target_dir) {
+        eprintln!("[!] Не удалось создать {}: {e}", target_dir.display());
+        return false;
+    }
+    let vbs_path = target_dir.join("bridge_autostart.vbs");
+
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("[!] Не удалось определить путь к шлюзу.");
         return false;
     };
-    let action = format!("\"{}\" --daemon", exe.display());
+
+    let _ = Command::new("sc")
+        .args(["config", "zapret", "start=", "auto"])
+        .output();
+    let _ = Command::new("sc")
+        .args(["config", "zapret", "depend=", "BFE/Tcpip"])
+        .output();
+
+    let norm_base = base_dir
+        .to_string_lossy()
+        .trim_end_matches('\\')
+        .replace('"', "\"\"");
+    let norm_exe = exe.to_string_lossy().replace('"', "\"\"");
+    let vbs_content = format!(
+        "' Zapret TV & Mobile Bridge -- Silent Admin AutoStart Launcher\r\n\
+         Option Explicit\r\n\
+         Dim fso, shell, curDir, exePath\r\n\
+         Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n\
+         Set shell = CreateObject(\"WScript.Shell\")\r\n\
+         curDir = \"{norm_base}\"\r\n\
+         exePath = \"{norm_exe}\"\r\n\
+         If Not fso.FolderExists(curDir) Or Not fso.FileExists(exePath) Then WScript.Quit\r\n\
+         shell.CurrentDirectory = curDir\r\n\
+         On Error Resume Next\r\n\
+         shell.Run \"sc start zapret\", 0, False\r\n\
+         shell.Run \"\"\"\" & exePath & \"\"\" --daemon\", 0, False\r\n"
+    );
+    if let Err(e) = std::fs::write(&vbs_path, vbs_content.as_bytes()) {
+        eprintln!("[!] Не удалось записать {}: {e}", vbs_path.display());
+        return false;
+    }
+
+    let action = format!("wscript.exe \"{}\"", vbs_path.display());
     let mut task = Command::new("schtasks");
     #[cfg(windows)]
     task.creation_flags(CREATE_NO_WINDOW);
@@ -1432,14 +1481,15 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
             "/sc",
             "onlogon",
             "/rl",
-            "limited",
+            "highest",
             "/f",
         ]),
         "Создание задачи автозапуска",
     ) {
         return false;
     }
-    println!("[+] Автозапуск шлюза включён при входе в Windows.");
+    let _ = win32::service_start("zapret");
+    println!("[+] Тихий автозапуск (Админ-VBS) включён при входе в Windows.");
     cmd_start(base_dir)
 }
 

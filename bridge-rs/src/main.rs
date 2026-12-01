@@ -120,6 +120,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 4. Daemon or Foreground Server runtime
+    if is_daemon {
+        zapret_tv_bridge_rs::win32::detach_daemon_console();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("bridge-worker")
@@ -264,10 +267,7 @@ fn selected_tg_engine() -> TgEngine {
 }
 
 fn stop_recorded_tg_pid(base_dir: &std::path::Path) {
-    menu::stop_recorded_process(
-        &base_dir.join("tg_proxy.pid"),
-        &menu::tg_exe_candidates(base_dir),
-    );
+    let _ = menu::stop_tg_processes(base_dir);
 }
 
 fn spawn_builtin_gateway(
