@@ -30,7 +30,8 @@ pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -
     let host = usable_proxy_host(proxy_host, "127.0.0.1");
     let lists = base_dir.join("lists");
     let stamp = format!(
-        "{}|{}|{}|{}",
+        "{:?}|{}|{}|{}|{}",
+        lists,
         list_stamp(&lists.join("list-google.txt")),
         list_stamp(&lists.join("list-general-user.txt")),
         list_stamp(&lists.join("list-exclude.txt")),
@@ -59,7 +60,7 @@ fn cached_tables(lists: &Path, stamp: &str) -> (String, String) {
     (targets, excludes)
 }
 
-fn usable_proxy_host(host: &str, default: &str) -> String {
+pub(crate) fn usable_proxy_host(host: &str, default: &str) -> String {
     let host = host.trim();
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host.to_string();
@@ -94,8 +95,10 @@ fn render_pac(host: &str, port: u16, target_object: &str, exclude_object: &str) 
     var h = String(host).toLowerCase();
     if (bridgePlain(h) || bridgeEnds(h, ".local") || bridgeEnds(h, ".lan") || bridgeEnds(h, ".internal") || h === "localhost") return "DIRECT";
     if (bridgePrivate(h)) return "DIRECT";
-    if (bridgeListed(h, BRIDGE_DIRECT_SUFFIXES) || bridgeObj(h, BRIDGE_FILE_EXCLUDES)) return "DIRECT";
-    if (bridgeListed(h, BRIDGE_PROXY_SUFFIXES) || bridgeObj(h, BRIDGE_FILE_TARGETS)) return proxy;
+    if (bridgeObj(h, BRIDGE_FILE_EXCLUDES)) return "DIRECT";
+    if (bridgeListed(h, BRIDGE_PROXY_SUFFIXES)) return proxy;
+    if (bridgeListed(h, BRIDGE_DIRECT_SUFFIXES)) return "DIRECT";
+    if (bridgeObj(h, BRIDGE_FILE_TARGETS)) return proxy;
     if (h.indexOf("animevost") >= 0 || h.indexOf("anilibria") >= 0 || h.indexOf("animedia") >= 0 || h.indexOf("jut.su") >= 0 || h.indexOf("animego") >= 0 || h.indexOf("rezka") >= 0) return proxy;
     if (bridgeEnds(h, ".ru") || bridgeEnds(h, ".su") || bridgeEnds(h, ".by") || bridgeEnds(h, ".kz") || bridgeEnds(h, ".xn--p1ai")) return "DIRECT";
     return proxy;
@@ -169,7 +172,7 @@ fn list_stamp(path: &Path) -> String {
         .and_then(|meta| meta.modified())
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs().to_string())
+        .map(|d| d.as_nanos().to_string())
         .unwrap_or_else(|| "0".to_string())
 }
 

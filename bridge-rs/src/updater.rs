@@ -5,6 +5,7 @@
 //! Scheduler entries, preserves user lists/secrets, and restarts services gracefully.
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -28,6 +29,7 @@ pub struct ReleaseInfo {
     pub asset_name: String,
     pub download_url: String,
     pub asset_size: u64,
+    pub asset_sha256: String,
     pub notes: String,
 }
 
@@ -103,42 +105,89 @@ pub fn decode_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("Invalid HTTP status line: {status_line}"))?;
 
-    let is_chunked = lines.any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-
+    let mut is_chunked = false;
+    let mut content_length = None;
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.trim().eq_ignore_ascii_case("chunked") || is_chunked {
+                return Err("Unsupported transfer encoding".into());
+            }
+            is_chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() {
+                return Err("Duplicate Content-Length".into());
+            }
+            content_length = Some(
+                value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid Content-Length")?,
+            );
+        }
+    }
     let body_raw = &raw[header_end + 4..];
     if !is_chunked {
+        if content_length.is_some_and(|length| length != body_raw.len()) {
+            return Err("Incomplete or oversized HTTP response body".into());
+        }
         return Ok((status_code, body_raw.to_vec()));
+    }
+    if content_length.is_some() {
+        return Err("Ambiguous HTTP response framing".into());
     }
 
     let mut decoded = Vec::new();
     let mut pos = 0usize;
-    while pos < body_raw.len() {
-        let Some(rel_crlf) = body_raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    loop {
+        let rel_crlf = body_raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("Missing HTTP chunk size or terminator")?;
         let size_line = std::str::from_utf8(&body_raw[pos..pos + rel_crlf])
-            .map_err(|_| "Invalid chunk size encoding".to_string())?;
+            .map_err(|_| "Invalid chunk size encoding")?;
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| format!("Invalid chunk hex length: {hex_part}"))?;
+        let len = usize::from_str_radix(hex_part, 16).map_err(|_| "Invalid chunk length")?;
         pos += rel_crlf + 2;
-        if chunk_len == 0 {
-            break;
+        if len == 0 {
+            let trailers = &body_raw[pos..];
+            if trailers != b"\r\n" && !trailers.ends_with(b"\r\n\r\n") {
+                return Err("Truncated HTTP chunked trailers".into());
+            }
+            return Ok((status_code, decoded));
         }
-        if pos + chunk_len > body_raw.len() {
-            return Err("Truncated chunked HTTP response".to_string());
+        let end = pos.checked_add(len).ok_or("Invalid chunk length")?;
+        let body = body_raw
+            .get(pos..end)
+            .ok_or("Truncated chunked HTTP body")?;
+        if body_raw.get(end..end.saturating_add(2)) != Some(b"\r\n") {
+            return Err("Missing HTTP chunk delimiter".into());
         }
-        decoded.extend_from_slice(&body_raw[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if pos + 2 <= body_raw.len() && &body_raw[pos..pos + 2] == b"\r\n" {
-            pos += 2;
-        }
+        decoded.extend_from_slice(body);
+        pos = end + 2;
     }
+}
 
-    Ok((status_code, decoded))
+fn stable_tag(tag: &str) -> Option<&str> {
+    let version = tag.strip_prefix('v')?;
+    let parts: Vec<_> = version.split('.').collect();
+    ((2..=3).contains(&parts.len())
+        && version.len() <= 32
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+        }))
+    .then_some(version)
+}
+
+fn expected_release_url(tag: &str) -> String {
+    format!(
+        "https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{REPO_NAME}-{tag}.zip"
+    )
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Parses GitHub `/releases/latest` JSON payload into [`ReleaseInfo`].
@@ -153,31 +202,32 @@ pub fn parse_release_json(json_str: &str) -> Result<ReleaseInfo, String> {
         .ok_or_else(|| "Release tag_name missing".to_string())?
         .to_string();
 
-    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
-    let html_url = val["html_url"].as_str().unwrap_or("").trim().to_string();
+    let version = stable_tag(&tag_name)
+        .ok_or("Invalid stable release tag")?
+        .to_string();
+    let html_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag_name}");
     let notes = val["body"].as_str().unwrap_or("").trim().to_string();
-
-    let mut chosen_asset: Option<(String, String, u64)> = None;
-    if let Some(assets) = val["assets"].as_array() {
-        for asset in assets {
-            let name = asset["name"].as_str().unwrap_or("").trim();
-            let url = asset["browser_download_url"].as_str().unwrap_or("").trim();
-            let size = asset["size"].as_u64().unwrap_or(0);
-            if !name.to_ascii_lowercase().ends_with(".zip") || url.is_empty() {
-                continue;
-            }
-            let preferred = name.to_ascii_lowercase().starts_with("zapret-lan-bridge");
-            if preferred || chosen_asset.is_none() {
-                chosen_asset = Some((name.to_string(), url.to_string(), size));
-                if preferred {
-                    break;
-                }
-            }
-        }
-    }
-
-    let (asset_name, download_url, asset_size) = chosen_asset
-        .ok_or_else(|| format!("ZIP archive asset not found in release {tag_name}"))?;
+    let asset_name = format!("{REPO_NAME}-{tag_name}.zip");
+    let download_url = expected_release_url(&tag_name);
+    let asset = val["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets.iter().find(|asset| {
+                asset["name"].as_str() == Some(asset_name.as_str())
+                    && asset["browser_download_url"].as_str() == Some(download_url.as_str())
+            })
+        })
+        .ok_or("Expected ZIP asset is missing from GitHub release")?;
+    let asset_size = asset["size"]
+        .as_u64()
+        .filter(|size| (102400..=512 * 1024 * 1024).contains(size))
+        .ok_or("Invalid release ZIP size")?;
+    let asset_sha256 = asset["digest"]
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| is_sha256(digest))
+        .ok_or("GitHub did not provide a valid release SHA-256; download the ZIP manually")?
+        .to_ascii_lowercase();
 
     Ok(ReleaseInfo {
         tag_name,
@@ -186,6 +236,7 @@ pub fn parse_release_json(json_str: &str) -> Result<ReleaseInfo, String> {
         asset_name,
         download_url,
         asset_size,
+        asset_sha256,
         notes,
     })
 }
@@ -236,21 +287,7 @@ pub fn fetch_latest_release() -> Result<ReleaseInfo, String> {
                     return Err("GitHub API response too large".to_string());
                 }
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                if raw.is_empty() {
-                    return Err(format!("GitHub API timeout: {e}"));
-                }
-                break;
-            }
-            Err(e) => {
-                if raw.is_empty() {
-                    return Err(format!("GitHub API read error: {e}"));
-                }
-                break;
-            }
+            Err(e) => return Err(format!("GitHub API read error: {e}")),
         }
     }
 
@@ -342,70 +379,173 @@ pub fn trigger_background_update_check() {
     });
 }
 
-fn verify_zip_file(path: &Path) -> Result<u64, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("Archive missing: {e}"))?;
-    let size = meta.len();
-    if size < 100 * 1024 {
-        return Err(format!("Downloaded archive too small ({size} bytes)"));
+fn verify_zip_file(path: &Path, size: u64, digest: &str) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Archive missing: {e}"))?;
+    let actual = file.metadata().map_err(|e| e.to_string())?.len();
+    if actual != size {
+        return Err(format!(
+            "Размер ZIP не совпадает: ожидалось {size}, получено {actual}"
+        ));
     }
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("Cannot read archive: {e}"))?;
-    let mut sig = [0u8; 2];
-    file.read_exact(&mut sig)
-        .map_err(|e| format!("Archive header read failed: {e}"))?;
-    if &sig != b"PK" {
-        return Err("Downloaded file is not a valid ZIP archive".to_string());
+    let mut sig = [0u8; 4];
+    file.read_exact(&mut sig).map_err(|e| e.to_string())?;
+    if sig != *b"PK\x03\x04" {
+        return Err("Downloaded file is not a ZIP archive".into());
     }
-    Ok(size)
+    let mut hasher = Sha256::new();
+    hasher.update(sig);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    if !hex::encode(hasher.finalize()).eq_ignore_ascii_case(digest) {
+        return Err("SHA-256 архива не совпадает с данными релиза GitHub".into());
+    }
+    Ok(())
 }
 
-/// Downloads the release ZIP using Windows built-in `curl.exe` with PowerShell WebClient fallback.
-pub fn download_release_zip(url: &str, dest: &Path) -> Result<u64, String> {
-    if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
+fn download_release_zip(release: &ReleaseInfo, dest: &Path) -> Result<(), String> {
+    if stable_tag(&release.tag_name) != Some(release.version.as_str())
+        || release.download_url != expected_release_url(&release.tag_name)
+        || !is_sha256(&release.asset_sha256)
+        || !(102400..=512 * 1024 * 1024).contains(&release.asset_size)
+    {
+        return Err("Invalid release metadata".into());
     }
-    let _ = std::fs::remove_file(dest);
-
-    let dest_str = dest.to_string_lossy().to_string();
-    let curl_ok = Command::new("curl.exe")
+    let success = Command::new("curl.exe")
         .args([
-            "-fSL",
+            "--disable",
+            "--fail",
+            "--show-error",
+            "--silent",
+            "--location",
+            "--max-redirs",
+            "4",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "15",
             "--max-time",
             "240",
-            "-o",
-            &dest_str,
-            url,
+            "--max-filesize",
         ])
+        .arg(release.asset_size.to_string())
+        .arg("--output")
+        .arg(dest)
+        .arg(&release.download_url)
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+        .map_err(|e| format!("curl.exe недоступен: {e}; скачайте ZIP вручную"))?;
+    if !success.success() {
+        return Err(format!("Не удалось скачать архив: {success}"));
+    }
+    verify_zip_file(dest, release.asset_size, &release.asset_sha256)
+}
 
-    if curl_ok {
-        if let Ok(sz) = verify_zip_file(dest) {
-            return Ok(sz);
-        }
+#[cfg(windows)]
+fn protected_update_dir() -> Result<PathBuf, String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: isize,
+            path: *mut *mut u16,
+        ) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(ptr: *mut c_void);
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            revision: u32,
+            result: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateDirectoryW(path: *const u16, attrs: *const SecurityAttributes) -> i32;
+        fn LocalFree(ptr: *mut c_void) -> *mut c_void;
     }
 
-    let _ = std::fs::remove_file(dest);
-    let ps_cmd = format!(
-        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-         (New-Object System.Net.WebClient).DownloadFile('{}', '{}')",
-        url.replace('\'', "''"),
-        dest_str.replace('\'', "''")
+    // ProgramData allows creating a new directory, not modifying another administrator's directory.
+    const PROGRAM_DATA: Guid = Guid(
+        0x62ab5d82,
+        0xfdc1,
+        0x4dc3,
+        [0xa9, 0xdd, 0x07, 0x0d, 0x1d, 0x49, 0x5d, 0x97],
     );
-    let ps_ok = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &ps_cmd])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-
-    if ps_ok {
-        return verify_zip_file(dest);
+    let mut wide_path = std::ptr::null_mut();
+    if unsafe { SHGetKnownFolderPath(&PROGRAM_DATA, 0, 0, &mut wide_path) } < 0
+        || wide_path.is_null()
+    {
+        return Err("Не удалось найти ProgramData".into());
     }
-
-    Err("Failed to download release archive via curl.exe and PowerShell".to_string())
+    let parent = unsafe {
+        let len = (0..).take_while(|&i| *wide_path.add(i) != 0).count();
+        let path = std::ffi::OsString::from_wide(std::slice::from_raw_parts(wide_path, len));
+        CoTaskMemFree(wide_path.cast());
+        PathBuf::from(path)
+    };
+    let path = parent.join(format!(
+        "ZapretBridge-update-{:032x}",
+        rand::random::<u128>()
+    ));
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let sddl: Vec<u16> = "O:BAG:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut descriptor = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Не удалось задать ACL обновления: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let attrs = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor,
+        inherit_handle: 0,
+    };
+    let created = unsafe { CreateDirectoryW(wide.as_ptr(), &attrs) } != 0;
+    let error = std::io::Error::last_os_error();
+    unsafe {
+        LocalFree(descriptor);
+    }
+    if !created {
+        return Err(format!(
+            "Не удалось создать защищённую папку обновления: {error}"
+        ));
+    }
+    Ok(path)
 }
 
 fn extract_zip_to_dir(zip_path: &Path, stage_dir: &Path) -> Result<PathBuf, String> {
@@ -416,7 +556,7 @@ fn extract_zip_to_dir(zip_path: &Path, stage_dir: &Path) -> Result<PathBuf, Stri
         .map_err(|e| format!("Cannot create staging directory: {e}"))?;
 
     let ps_cmd = format!(
-        "Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+        "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
          [System.IO.Compression.ZipFile]::ExtractToDirectory('{}', '{}')",
         zip_path.to_string_lossy().replace('\'', "''"),
         stage_dir.to_string_lossy().replace('\'', "''")
@@ -527,15 +667,20 @@ pub fn build_update_batch_script(
     was_running: bool,
     version_label: &str,
 ) -> String {
-    let stage_s = stage_root.to_string_lossy().trim_end_matches('\\').to_string();
-    let target_s = target_dir.to_string_lossy().trim_end_matches('\\').to_string();
-    let zip_s = zip_path.to_string_lossy().to_string();
-    let stage_base_s = stage_base.to_string_lossy().to_string();
+    let batch_path = |path: &Path| {
+        path.to_string_lossy()
+            .trim_end_matches('\\')
+            .replace('%', "%%")
+    };
+    let stage_s = batch_path(stage_root);
+    let target_s = batch_path(target_dir);
+    let zip_s = batch_path(zip_path);
+    let stage_base_s = batch_path(stage_base);
 
     let startup_line = if had_startup {
         format!(
             "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
-             \"%NEW_EXE%\" --startup-enable >nul 2>&1\r\n"
+             \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
         )
     } else {
         String::new()
@@ -543,10 +688,9 @@ pub fn build_update_batch_script(
 
     let strategy_line = if let Some(strat) = strategy.filter(|s| !s.trim().is_empty()) {
         format!(
-            "echo [*] Обновление пути службы Zapret [{}]...\r\n\
-             \"%NEW_EXE%\" --install-strategy \"{}\" >nul 2>&1\r\n",
-            strat,
-            strat.replace('"', "")
+            "echo [*] Обновление пути службы Zapret...\r\n\
+             \"%NEW_EXE%\" --install-strategy \"{}\" || goto :update_failed\r\n",
+            strat.replace('"', "").replace('%', "%%")
         )
     } else {
         String::new()
@@ -554,7 +698,8 @@ pub fn build_update_batch_script(
 
     let start_line = if was_running {
         "echo [*] Запуск обновлённого шлюза...\r\n\
-         \"%NEW_EXE%\" --start >nul 2>&1\r\n"
+         \"%NEW_EXE%\" --firewall || goto :update_failed\r\n\
+         \"%NEW_EXE%\" --start || goto :update_failed\r\n"
             .to_string()
     } else {
         String::new()
@@ -562,6 +707,7 @@ pub fn build_update_batch_script(
 
     format!(
         "@echo off\r\n\
+         setlocal DisableDelayedExpansion\r\n\
          chcp 65001 >nul 2>&1\r\n\
          title ОБНОВЛЕНИЕ ZAPRET TV ^& MOBILE BRIDGE {version_label}\r\n\
          echo.\r\n\
@@ -571,34 +717,15 @@ pub fn build_update_batch_script(
          echo [*] Ожидание завершения текущего процесса...\r\n\
          timeout /t 2 /nobreak >nul\r\n\
          echo [*] Корректная остановка службы Zapret и шлюза...\r\n\
-         sc stop zapret >nul 2>&1\r\n\
-         set /a _w=0\r\n\
-         :wait_zapret\r\n\
-         sc query zapret 2>nul | findstr /i \"STOPPED\" >nul && goto :zapret_stopped\r\n\
-         set /a _w+=1\r\n\
-         if %_w% GEQ 12 goto :zapret_stopped\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         goto :wait_zapret\r\n\
-         :zapret_stopped\r\n\
-         tasklist /FI \"IMAGENAME eq winws.exe\" 2>nul | findstr /i \"winws.exe\" >nul && taskkill /F /IM winws.exe >nul 2>&1\r\n\
-         sc stop WinDivert >nul 2>&1\r\n\
-         sc delete WinDivert >nul 2>&1\r\n\
-         sc stop WinDivert14 >nul 2>&1\r\n\
-         sc delete WinDivert14 >nul 2>&1\r\n\
-         taskkill /F /IM ZapretTVBridge.exe >nul 2>&1\r\n\
-         taskkill /F /IM tgwsproxy.exe >nul 2>&1\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
-         echo [*] Удаление старых задач Планировщика заданий и автозагрузки...\r\n\
-         schtasks /delete /tn \"Zapret_TV_Bridge\" /f >nul 2>&1\r\n\
-         schtasks /delete /tn \"ZapretTVBridge\" /f >nul 2>&1\r\n\
-         powershell -NoProfile -Command \"Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {{ $_.TaskName -match 'Zapret.*Bridge|ZapretTVBridge' }} | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
-         reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"ZapretTVBridge\" /f >nul 2>&1\r\n\
-         reg delete \"HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\" /v \"ZapretTVBridge\" /f >nul 2>&1\r\n\
-         del /f /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Zapret_TV_Bridge.lnk\" >nul 2>&1\r\n\
-         del /f /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\Zapret_TV_Bridge.vbs\" >nul 2>&1\r\n\
-         del /f /q \"%LOCALAPPDATA%\\ZapretTVBridge\\bridge_autostart.vbs\" >nul 2>&1\r\n\
-         echo [*] Копирование файлов новой версии в {target_s}...\r\n\
-         xcopy \"{stage_s}\\*\" \"{target_s}\\\" /E /Y /I /Q >nul 2>&1\r\n\
+         set \"OLD_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
+         if not exist \"%OLD_EXE%\" set \"OLD_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
+         \"%OLD_EXE%\" --startup-disable || goto :update_failed\r\n\
+         \"%OLD_EXE%\" --stop-service || goto :update_failed\r\n\
+         \"%OLD_EXE%\" --stop || goto :update_failed\r\n\
+         \"%OLD_EXE%\" --stop-update-processes || goto :update_failed\r\n\
+         echo [*] Копирование файлов новой версии...\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:3 /W:2 /FP /NP\r\n\
+         if errorlevel 8 goto :update_failed\r\n\
          set \"NEW_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%NEW_EXE%\" set \"NEW_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
          {strategy_line}\
@@ -609,55 +736,57 @@ pub fn build_update_batch_script(
          echo.\r\n\
          echo [+] Программа успешно обновлена до версии {version_label}!\r\n\
          timeout /t 3 >nul\r\n\
-         del /f /q \"%~f0\" >nul 2>&1\r\n"
+         del /f /q \"%~f0\" >nul 2>&1\r\n\
+         exit /b 0\r\n\
+         :update_failed\r\n\
+         echo [!] Обновление не завершено. Проверьте ошибки выше. Архив и распакованные файлы сохранены.\r\n\
+         echo [!] Если файл занят, закройте процессы этой установки или распакуйте ZIP в новую папку.\r\n\
+         echo [!] Папка подготовленных файлов: \"{stage_s}\"\r\n\
+         pause\r\n\
+         exit /b 1\r\n"
     )
-}
-
-/// Checks if a matching Zapret Bridge scheduled task exists even if Startup folder/registry checks differ.
-fn has_bridge_scheduled_task() -> bool {
-    let direct = Command::new("schtasks")
-        .args(["/query", "/tn", "Zapret_TV_Bridge"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if direct {
-        return true;
-    }
-    Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            "if (Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -match 'Zapret.*Bridge|ZapretTVBridge' }) { exit 0 } else { exit 1 }",
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
 }
 
 /// Performs interactive or CLI self-update to `release`, replacing legacy scheduled tasks cleanly.
 pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Самообновление доступно только в Windows".into());
+    }
+    if !release
+        .version
+        .bytes()
+        .all(|c| c.is_ascii_digit() || c == b'.')
+        || parse_version_tuple(&release.version).is_none()
+    {
+        return Err("Самообновление ожидает стабильный релиз с числовой версией".into());
+    }
+    #[cfg(windows)]
+    let temp_dir = protected_update_dir()?;
+    #[cfg(not(windows))]
     let temp_dir = std::env::temp_dir();
-    let zip_path = temp_dir.join(format!("ztb_update_{}.zip", release.version));
-    let stage_base = temp_dir.join(format!("ztb_stage_{}", release.version));
-
+    let zip_path = temp_dir.join("release.zip");
+    let stage_base = temp_dir.join("package");
     println!(
         "[*] Скачивание {} ({:.2} МБ)...",
         release.asset_name,
         release.asset_size as f64 / (1024.0 * 1024.0)
     );
-    let bytes = download_release_zip(&release.download_url, &zip_path)?;
-    println!(
-        "[+] Архив загружен ({:.2} МБ). Распаковка...",
-        bytes as f64 / (1024.0 * 1024.0)
-    );
+    download_release_zip(release, &zip_path)?;
+    println!("[+] SHA-256 архива подтверждён. Распаковка...");
 
     let stage_root = extract_zip_to_dir(&zip_path, &stage_base)?;
     preserve_user_state_in_stage(base_dir, &stage_root);
 
-    let had_startup = crate::menu::is_startup_enabled() || has_bridge_scheduled_task();
+    let had_startup = crate::menu::is_startup_enabled();
     let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
     let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
     let strategy_to_apply = if !active_strategy.is_empty() {
+        if !active_strategy
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b))
+        {
+            return Err("Недопустимое имя стратегии для автообновления".into());
+        }
         Some(active_strategy)
     } else if zapret_running {
         Some("general (ALT12)".to_string())
@@ -673,10 +802,10 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         had_startup,
         strategy_to_apply.as_deref(),
         bridge_running || zapret_running,
-        &release.tag_name,
+        &format!("v{}", release.version),
     );
 
-    let script_path = temp_dir.join("ztb_apply_update.cmd");
+    let script_path = temp_dir.join("apply.cmd");
     std::fs::write(&script_path, cmd_content.as_bytes())
         .map_err(|e| format!("Failed to write updater script: {e}"))?;
 
@@ -686,7 +815,8 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x00000010;
         Command::new("cmd.exe")
-            .args(["/c", &script_path.to_string_lossy()])
+            .args(["/d", "/c"])
+            .arg(&script_path)
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|e| format!("Failed to launch updater script: {e}"))?;
@@ -732,6 +862,7 @@ mod tests {
                 {
                     "name": "zapret-lan-bridge-v1.20.zip",
                     "browser_download_url": "https://github.com/for1lord/zapret-lan-bridge/releases/download/v1.20/zapret-lan-bridge-v1.20.zip",
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "size": 57000000
                 }
             ]
@@ -741,6 +872,14 @@ mod tests {
         assert_eq!(info.version, "1.20");
         assert_eq!(info.asset_name, "zapret-lan-bridge-v1.20.zip");
         assert_eq!(info.asset_size, 57000000);
+        assert_eq!(info.asset_sha256, "a".repeat(64));
+        assert!(parse_release_json(&json.replace(
+            "https://github.com/for1lord/",
+            "https://example.org/for1lord/"
+        ))
+        .is_err());
+        assert!(parse_release_json(&json.replace("sha256:", "md5:")).is_err());
+        assert!(parse_release_json(&json.replace("v1.20", "v1.20-invalid")).is_err());
     }
 
     #[test]
@@ -757,6 +896,28 @@ mod tests {
     }
 
     #[test]
+    fn zip_verification_requires_both_size_and_digest() {
+        let path =
+            std::env::temp_dir().join(format!("ztb_verify_{:016x}.zip", rand::random::<u64>()));
+        let zip = b"PK\x03\x04fixture";
+        let digest = hex::encode(Sha256::digest(zip));
+        std::fs::write(&path, zip).unwrap();
+        assert!(verify_zip_file(&path, zip.len() as u64, &digest).is_ok());
+        assert!(verify_zip_file(&path, zip.len() as u64 + 1, &digest).is_err());
+        assert!(verify_zip_file(&path, zip.len() as u64, &"0".repeat(64)).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn truncated_http_responses_are_rejected() {
+        assert!(decode_http_response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc").is_err());
+        assert!(decode_http_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn test_build_update_batch_script_replaces_tasks_and_stops_gracefully() {
         let script = build_update_batch_script(
             Path::new(r"C:\Temp\stage"),
@@ -768,16 +929,24 @@ mod tests {
             true,
             "v1.20",
         );
-        assert!(script.contains("sc stop zapret"));
-        assert!(script.contains("sc stop WinDivert"));
-        assert!(script.contains("sc delete WinDivert"));
-        assert!(script.contains("schtasks /delete /tn \"Zapret_TV_Bridge\" /f"));
-        assert!(script.contains("Unregister-ScheduledTask"));
-        assert!(script.contains("--install-strategy \"general (ALT12)\""));
-        assert!(script.contains("--startup-enable"));
-        assert!(script.contains("--start"));
-        // Graceful sc stop must appear before fallback winws taskkill
-        assert!(script.find("sc stop zapret").unwrap() < script.find("taskkill /F /IM winws.exe").unwrap());
+        assert!(script.contains("--stop-service || goto :update_failed"));
+        assert!(script.contains("--stop || goto :update_failed"));
+        assert!(script.contains("--startup-disable || goto :update_failed"));
+        assert!(!script.contains("taskkill"));
+        assert!(script.contains("--install-strategy \"general (ALT12)\" || goto :update_failed"));
+        assert!(script.contains("--startup-enable || goto :update_failed"));
+        assert!(script.contains("--start || goto :update_failed"));
+        assert!(script.contains("--stop-update-processes || goto :update_failed"));
+        assert!(script.contains("/E /IS /IT /XJ /R:3 /W:2 /FP /NP"));
+        assert!(script.contains("if errorlevel 8 goto :update_failed"));
+        assert!(script.contains(":update_failed\r\n"));
+        assert!(
+            script.find("--stop-service").unwrap()
+                < script.find("--stop-update-processes").unwrap()
+        );
+        assert!(
+            script.find("--stop-update-processes").unwrap() < script.find("robocopy.exe").unwrap()
+        );
     }
 
     #[test]

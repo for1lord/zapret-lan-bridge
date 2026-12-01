@@ -1,0 +1,235 @@
+name: Windows checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: bridge-rs
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the Rust toolchain
+        run: rustup update stable
+      - name: Unit tests
+        run: cargo test --locked --lib --bins
+      - name: Build Windows x64 executable
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Test startup, shutdown and cleanup of a previous installation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Reserve-Port {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            return $listener
+          }
+          $dir = Join-Path $env:RUNNER_TEMP ('bridge-smoke-' + [guid]::NewGuid())
+          New-Item -ItemType Directory (Join-Path $dir 'lists') -Force | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' $dir
+          $exe = Join-Path $dir 'ZapretTVBridge.exe'
+          $http = Reserve-Port
+          $socks = Reserve-Port
+          $tg = Reserve-Port
+          $httpPort = $http.LocalEndpoint.Port
+          $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$httpPort"
+          $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($socks.LocalEndpoint.Port)"
+          $env:BRIDGE_TG_ADDR = "127.0.0.1:$($tg.LocalEndpoint.Port)"
+          $env:BRIDGE_TG_ENGINE = 'builtin'
+          $tg.Stop()
+          $http.Stop()
+          $legacyPid = $null
+          try {
+            & $exe --start
+            if ($LASTEXITCODE -eq 0) { throw 'Start succeeded with SOCKS5 port occupied' }
+            if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Failed startup left a PID file' }
+            $probe = [System.Net.Sockets.TcpClient]::new()
+            try { $probe.Connect('127.0.0.1', $socks.LocalEndpoint.Port) } finally { $probe.Dispose() }
+            $socks.Stop()
+            & $exe --start
+            if ($LASTEXITCODE -ne 0) { throw 'Start did not report readiness' }
+            $response = Invoke-WebRequest "http://127.0.0.1:$httpPort/health" -TimeoutSec 5
+            if ($response.StatusCode -ne 200) { throw 'Health endpoint did not respond' }
+            & $exe --stop
+            if ($LASTEXITCODE -ne 0) { throw 'Stop failed' }
+            if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Stop left a PID file' }
+
+            # Simulate an existing installation without a readable PID file.
+            $again = Reserve-Port
+            $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$($again.LocalEndpoint.Port)"
+            $again.Stop()
+            & $exe --start
+            if ($LASTEXITCODE -ne 0) { throw 'Could not start the previous installation' }
+            $pidFile = Join-Path $dir 'tv_proxy.pid'
+            $legacyPid = [int](Get-Content -LiteralPath $pidFile -Raw)
+            Remove-Item -LiteralPath $pidFile
+            New-Item -ItemType Directory (Join-Path $dir 'presets') -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $dir 'service.bat') -Value 'ZapretTVBridge.exe --menu'
+            $managerDir = Join-Path $dir 'new copy'
+            New-Item -ItemType Directory (Join-Path $managerDir 'lists') -Force | Out-Null
+            $managerExe = Join-Path $managerDir 'ZapretTVBridge.exe'
+            Copy-Item -LiteralPath $exe -Destination $managerExe
+            & $managerExe --remove-all
+            if ($LASTEXITCODE -ne 0) { throw 'Removal from the second installation failed' }
+            if (Get-Process -Id $legacyPid -ErrorAction SilentlyContinue) { throw 'Removal left the previous Bridge running' }
+          } finally {
+            if ($legacyPid -and (Get-Process -Id $legacyPid -ErrorAction SilentlyContinue)) {
+              Set-Content -LiteralPath (Join-Path $dir 'tv_proxy.pid') -Value $legacyPid
+            }
+            $socks.Stop()
+            & $exe --stop
+            $log = Join-Path $dir 'tv_proxy.log'
+            if (Test-Path $log) { Get-Content $log }
+            Remove-Item -Recurse -Force $dir
+          }
+      - name: Package Windows distribution
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $base = Join-Path $env:RUNNER_TEMP 'zapret-lan-bridge-v1.24.zip'
+          gh release download v1.24 --repo $env:GITHUB_REPOSITORY --pattern 'zapret-lan-bridge-v1.24.zip' --output $base
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to download the base distribution' }
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+\.\d+)(?:\.0)?"') { throw 'Cannot read release version' }
+          ../scripts/package-windows.ps1 -BaseZip $base `
+            -BridgeExe 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' `
+            -OutputZip "../dist/zapret-lan-bridge-v$($Matches[1]).zip"
+      - name: Verify packaged dashboard and default Telegram engine
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem ../dist -File -Filter '*.zip')[0]
+          $dir = Join-Path $env:RUNNER_TEMP ('bridge-bundle-' + [guid]::NewGuid())
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $dir
+          $exe = Join-Path $dir 'bin/ZapretTVBridge.exe'
+          $listeners = @(1..3 | ForEach-Object {
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            $listener
+          })
+          $ports = @($listeners | ForEach-Object { $_.LocalEndpoint.Port })
+          $listeners | ForEach-Object { $_.Stop() }
+          $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$($ports[0])"
+          $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($ports[1])"
+          $env:BRIDGE_TG_ADDR = "127.0.0.1:$($ports[2])"
+          Remove-Item Env:BRIDGE_TG_ENGINE -ErrorAction SilentlyContinue
+          Remove-Item Env:BRIDGE_TG_MEDIA_H2 -ErrorAction SilentlyContinue
+          $baseUrl = "http://127.0.0.1:$($ports[0])"
+          $stage = 'Bridge startup'
+          try {
+            & $exe --start
+            if ($LASTEXITCODE -ne 0) { throw 'Packaged Bridge did not start' }
+            $stage = 'Telegram socket readiness'
+            $status = $null
+            for ($n = 0; $n -lt 60; $n++) {
+              $status = Invoke-RestMethod "$baseUrl/api/status" -TimeoutSec 5
+              if ($status.contours.tg_active) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (!$status.contours.tg_active) { throw 'Packaged Telegram engine did not bind its port' }
+            $stage = 'Bundled Telegram process'
+            $tgPid = [int](Get-Content -LiteralPath (Join-Path $dir 'tg_proxy.pid') -Raw)
+            if ((Get-Process -Id $tgPid).ProcessName -ne 'tgwsproxy') { throw 'Expected the bundled Telegram engine in auto mode' }
+            $stage = 'Telegram media H2 default'
+            $helper = Get-CimInstance Win32_Process -Filter "ProcessId = $tgPid"
+            if (!$helper -or $helper.CommandLine -notmatch '(?:^|\s)--no-h2(?:\s|$)') {
+              throw 'The bundled helper was not started with --no-h2'
+            }
+            $stage = 'Primary LAN dashboard'
+            $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
+            $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
+            if ($page.Content -notmatch ('tg://proxy\?[^" ]+&amp;port=' + $ports[2] + '&amp;secret=dd[0-9a-f]{32}')) {
+              throw 'Telegram link is missing from the primary dashboard'
+            }
+            $stage = 'Embedded Cyrillic font'
+            $font = Invoke-WebRequest "$baseUrl/bridge-ui/nunito-cyrillic.woff2" -TimeoutSec 5
+            if (($font.Headers['Content-Type'] -join ',') -notmatch '^font/woff2\b') { throw 'Embedded font is not served' }
+            $stage = 'Update process cleanup without PID files'
+            $bridgePidFile = Join-Path $dir 'tv_proxy.pid'
+            $bridgePid = [int](Get-Content -LiteralPath $bridgePidFile -Raw)
+            $tgPidFile = Join-Path $dir 'tg_proxy.pid'
+            Remove-Item -LiteralPath $bridgePidFile, $tgPidFile
+            $otherDir = Join-Path $dir 'unrelated folder'
+            New-Item -ItemType Directory -Path $otherDir | Out-Null
+            $otherExe = Join-Path $otherDir 'tgwsproxy.exe'
+            Copy-Item (Join-Path $env:SystemRoot 'System32/ping.exe') -Destination $otherExe
+            $otherProcess = Start-Process -FilePath $otherExe -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -PassThru
+            try {
+              & $exe --stop-update-processes
+              if ($LASTEXITCODE -ne 0) { throw 'Update process cleanup failed' }
+              if (Get-Process -Id $bridgePid, $tgPid -ErrorAction SilentlyContinue) { throw 'A Bridge process was left running' }
+              if (!(Get-Process -Id $otherProcess.Id -ErrorAction SilentlyContinue)) { throw 'Update stopped an unrelated process' }
+            } finally {
+              if (!$otherProcess.HasExited) { $otherProcess.Kill(); $otherProcess.WaitForExit() }
+              if (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue) { Set-Content -LiteralPath $bridgePidFile -Value $bridgePid }
+              if (Get-Process -Id $tgPid -ErrorAction SilentlyContinue) { Set-Content -LiteralPath $tgPidFile -Value $tgPid }
+            }
+          } catch {
+            Write-Host "::error::Packaged smoke test failed at ${stage}: $($_.Exception.Message)"
+            throw
+          } finally {
+            & $exe --stop
+            foreach ($name in @('tv_proxy.log', 'tg_proxy.log')) {
+              $log = Join-Path $dir $name
+              if (Test-Path -LiteralPath $log) {
+                # Don't emit Telegram secrets or connection links from the helper's startup log.
+                Get-Content -LiteralPath $log | Where-Object { $_ -notmatch '(?i)secret|tg://|t\.me/proxy|[0-9a-f]{32}' }
+              }
+            }
+            # Some bundled helpers use a launcher and a worker with the same image.
+            # This test owns both paths in the temporary extraction only.
+            $helperPaths = @((Join-Path $dir 'bin/tgwsproxy.exe'), (Join-Path $dir 'tgwsproxy.exe'))
+            Get-Process -Name tgwsproxy -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $helperPaths } | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Continue
+          }
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: zapret-lan-bridge-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  attach-to-draft:
+    needs: windows
+    if: github.event_name == 'push'
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zapret-lan-bridge-windows-x64
+          path: release
+      - name: Attach verified assets to the draft for this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $zips = @(Get-ChildItem -LiteralPath release -File -Filter '*.zip')
+          if ($zips.Count -ne 1 -or $zips[0].BaseName -notmatch '^zapret-lan-bridge-(v\d+\.\d+)$') {
+            throw 'Unexpected release ZIP name'
+          }
+          $tag = $Matches[1]
+          $release = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,targetCommitish 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host 'No release draft to populate'; exit 0 }
+          $draft = $release | ConvertFrom-Json
+          if (!$draft.isDraft -or $draft.targetCommitish -ne $env:GITHUB_SHA) {
+            Write-Host 'The release is published or targets a different commit; no assets were changed'
+            exit 0
+          }
+          $zip = $zips[0].FullName
+          gh release upload $tag $zip --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Could not attach files to the release draft' }

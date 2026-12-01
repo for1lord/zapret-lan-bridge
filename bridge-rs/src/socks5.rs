@@ -470,17 +470,52 @@ pub async fn handle_socks5_stream(
     .await
 }
 
-/// Binds a dedicated standalone SOCKS5 listener socket without starting the accept loop.
-pub fn bind_socks5_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+/// Binds a listener without sharing its port with another Windows process.
+pub fn bind_proxy_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
+    // SO_REUSEADDR on Windows can allow binding over another listener.
+    #[cfg(windows)]
+    set_exclusive_address_use(&socket)?;
+    #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE as u32);
     let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE as u32);
     socket.bind(addr)?;
     socket.listen(1024)
+}
+
+#[cfg(windows)]
+fn set_exclusive_address_use(socket: &TcpSocket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(socket: usize, level: i32, option: i32, value: *const i32, len: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_EXCLUSIVEADDRUSE: i32 = !0x0004; // bitwise complement of SO_REUSEADDR
+    let enable = 1i32;
+    let rc = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            &enable,
+            4,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+    }
+}
+
+pub fn bind_socks5_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
+    bind_proxy_listener(addr)
 }
 
 /// Runs the SOCKS5 accept loop on an already-bound listener.
@@ -493,18 +528,27 @@ pub async fn run_socks5_accept_loop(
         println!("[SOCKS5] Dedicated listener active on {}", addr);
     }
 
+    let slots = Arc::new(tokio::sync::Semaphore::new(
+        crate::proxy::MAX_PROXY_CONNECTIONS,
+    ));
     loop {
         let (stream, _peer_addr) = match listener.accept().await {
             Ok(conn) => conn,
             Err(_) => {
                 metrics.inc_errors();
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            metrics.inc_errors();
+            continue;
         };
         let router_cloned = router.clone();
         let metrics_cloned = metrics.clone();
 
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_socks5_stream(stream, router_cloned, metrics_cloned).await;
         });
     }
