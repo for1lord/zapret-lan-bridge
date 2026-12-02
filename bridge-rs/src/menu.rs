@@ -1048,11 +1048,14 @@ pub fn cmd_remove_strategy() -> bool {
 // A helper name (especially winws.exe) alone does not identify our install.
 // Match the layout and launcher from the project's released packages.
 #[cfg(any(windows, test))]
-fn is_bridge_package_image(image: &Path, expected_name: &str) -> bool {
+fn is_bridge_package_image(image: &Path, allowed_names: &[&str]) -> bool {
     let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    if !name.eq_ignore_ascii_case(expected_name) {
+    if !allowed_names
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    {
         return false;
     }
     let Some(dir) = image.parent() else {
@@ -1119,7 +1122,7 @@ fn stop_package_processes(names: &[&str]) -> bool {
                 continue;
             }
         };
-        if !is_bridge_package_image(&canonical, &name) {
+        if !is_bridge_package_image(&canonical, names) {
             continue;
         }
         if win32::kill_owned_process(pid, std::slice::from_ref(&canonical)) {
@@ -1275,7 +1278,17 @@ pub fn stop_tg_processes(base_dir: &Path) -> bool {
 
 /// Stops only the processes owned by this installation.
 pub fn cmd_stop(base_dir: &Path) -> bool {
-    if !stop_recorded_process(&base_dir.join("tv_proxy.pid"), &bridge_candidates()) {
+    let mut bridge_stopped =
+        stop_recorded_process(&base_dir.join("tv_proxy.pid"), &bridge_candidates());
+    #[cfg(windows)]
+    {
+        bridge_stopped &= stop_dir_processes(
+            base_dir,
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"],
+            "Не удалось остановить процесс шлюза в этой папке",
+        );
+    }
+    if !bridge_stopped {
         return false;
     }
     let tg_stopped = stop_tg_processes(base_dir);
@@ -2063,35 +2076,39 @@ mod tests {
 
         assert!(is_bridge_package_image(
             &legacy.join("bin/ZapretTVBridge.exe"),
-            "ZapretTVBridge.exe"
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"]
+        ));
+        assert!(is_bridge_package_image(
+            &legacy.join("bin/ZapretTVBridge_old.exe"),
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"]
         ));
         assert!(is_bridge_package_image(
             &legacy.join("ZapretTVBridge_old.exe"),
-            "ZapretTVBridge_old.exe"
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"]
         ));
         assert!(is_bridge_package_image(
             &legacy.join("bin/winws.exe"),
-            "winws.exe"
+            &["winws.exe"]
         ));
         assert!(is_bridge_package_image(
             &legacy.join("bin/TgWsProxy.exe"),
-            "tgwsproxy.exe"
+            &["tgwsproxy.exe"]
         ));
         assert!(!is_bridge_package_image(
             &unrelated.join("bin/winws.exe"),
-            "winws.exe"
+            &["winws.exe"]
         ));
         assert!(!is_bridge_package_image(
             &unrelated.join("ZapretTVBridge.exe"),
-            "ZapretTVBridge.exe"
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"]
         ));
         assert!(!is_bridge_package_image(
             &legacy.join("bin/other.exe"),
-            "ZapretTVBridge.exe"
+            &["ZapretTVBridge.exe", "ZapretTVBridge_old.exe"]
         ));
         assert!(!is_bridge_package_image(
             &legacy.join("nested/bin/winws.exe"),
-            "winws.exe"
+            &["winws.exe"]
         ));
         std::fs::remove_dir_all(temp).unwrap();
     }
