@@ -1,2 +1,14 @@
 # Custom user target domains (one per line)
 domain.example.abc
+
+# Apple App Store & API
+apps.apple.com
+amp-api-search-edge.apps.apple.com
+amp-api.apps.apple.com
+amp-api-edge.apps.apple.com
+
+# Streaming & Social CDN
+threads.net
+ttvnw.net
+jtvnw.net
+twitchcdn.net
