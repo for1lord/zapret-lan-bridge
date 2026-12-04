@@ -1414,11 +1414,6 @@ fn render_dashboard_html(
     } else {
         "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret и диагностика</h3><p>Стратегии, GameFilter, YouTube WS, списки IPSet и системные инструменты</p></div></div><p class=\"hint\">Режим просмотра с другого устройства в сети. Чтобы менять стратегии и системные параметры, откройте этот же адрес в браузере на самом компьютере со шлюзом.</p></section>"
     };
-    let zapret_panel = if can_edit {
-        include_str!("dashboard/zapret_panel.html")
-    } else {
-        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret и диагностика</h3><p>Стратегии, GameFilter, YouTube WS, списки IPSet и системные инструменты</p></div></div><p class=\"hint\">Настройка службы Zapret и системных параметров доступна только непосредственно на ПК со шлюзом по адресу <code>http://127.0.0.1:8080/</code>.</p></section>"
-    };
     let state = |active| if active { "up" } else { "" };
     let state_text = |active| {
         if active {
