@@ -977,7 +977,20 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
     }
 
     println!("\n[*] Применение стратегии: {}", selected_name);
-    let parsed_args = match parse_strategy_args(&selected_bat, bin_dir, &lists_dir) {
+    let mut settings = crate::zapret_ctl::ZapretSettings::load(base_dir);
+    settings.selected_strategy = selected_name.clone();
+    let _ = settings.save(base_dir);
+    let _ = crate::zapret_ctl::enable_tcp_timestamps();
+
+    let parsed_args = match crate::zapret_ctl::build_strategy_args_with_settings(
+        base_dir,
+        &selected_bat,
+        bin_dir,
+        &lists_dir,
+        &settings,
+    )
+    .or_else(|| parse_strategy_args(&selected_bat, bin_dir, &lists_dir))
+    {
         Some(args) => args,
         None => {
             println!("[!] Не удалось разобрать параметры запуска из файла стратегии.");

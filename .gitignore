@@ -55,8 +55,10 @@ GEMINI.md
 *.gemini*
 .gemini/
 
-# Rust build artifacts
+# Rust build artifacts & runtime web configuration
 target/
 **/target/
 routing_rules.bin
+zapret_settings.json
+*.dat
 *.dll

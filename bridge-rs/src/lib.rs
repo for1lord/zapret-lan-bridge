@@ -12,3 +12,4 @@ pub mod socks5;
 pub mod updater;
 pub mod web;
 pub mod win32;
+pub mod zapret_ctl;
