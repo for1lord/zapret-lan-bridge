@@ -209,4 +209,311 @@
         button.disabled = false;
       }
     });
+
+  // Zapret Control Center (loopback 127.0.0.1 only)
+  const zcRoot = byId("zapret-center");
+  if (zcRoot && byId("zc-settings-form")) {
+    const zcTabs = $all("[data-zctab]");
+    zcTabs.forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const target = tab.dataset.zctab;
+        zcTabs.forEach((t) => {
+          const active = t.dataset.zctab === target;
+          t.setAttribute("aria-selected", String(active));
+          const pane = byId("zc-pane-" + t.dataset.zctab);
+          if (pane) pane.hidden = !active;
+        });
+      });
+    });
+
+    const renderServiceBadge = (active, strategy) => {
+      const badge = byId("zc-service-badge");
+      if (!badge) return;
+      badge.classList.toggle("online", !!active);
+      badge.textContent = active
+        ? strategy
+          ? "Активна: " + strategy
+          : "Служба запущена"
+        : "Служба остановлена";
+    };
+
+    const populateFakes = (fakes) => {
+      if (!fakes) return;
+      const selDiscord = byId("zc-fake-discord");
+      const selGame = byId("zc-fake-game");
+      const list = byId("zc-blob-list");
+      selDiscord.replaceChildren();
+      selGame.replaceChildren();
+      list.replaceChildren();
+
+      for (const blob of fakes.available || []) {
+        const optD = document.createElement("option");
+        optD.value = blob.filename;
+        optD.textContent = blob.filename + " (" + blob.size + " Б)";
+        if (fakes.active_discord_udp === blob.filename) optD.selected = true;
+        selDiscord.append(optD);
+
+        const optG = document.createElement("option");
+        optG.value = blob.filename;
+        optG.textContent = blob.filename + " (" + blob.size + " Б)";
+        if (fakes.active_game_udp === blob.filename) optG.selected = true;
+        selGame.append(optG);
+
+        const li = document.createElement("li");
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = blob.filename;
+        const metaSpan = document.createElement("span");
+        metaSpan.textContent = blob.size + " Б · " + blob.sha256_short;
+        li.append(nameSpan, metaSpan);
+        list.append(li);
+      }
+      if (!(fakes.available || []).length) {
+        const li = document.createElement("li");
+        li.textContent = "Шаблоны .bin не найдены в папке bin/";
+        list.append(li);
+      }
+    };
+
+    const renderDiagnostics = (items) => {
+      const box = byId("zc-diag-results");
+      if (!box) return;
+      box.replaceChildren();
+      for (const item of items || []) {
+        const row = document.createElement("div");
+        row.className = "zc-diag-row";
+        const head = document.createElement("div");
+        head.className = "zc-diag-head";
+        const pill = document.createElement("span");
+        const cls =
+          item.level === "ok" ? "ok" : item.level === "warn" ? "warn" : "err";
+        pill.className = "zc-pill " + cls;
+        pill.textContent =
+          item.level === "ok" ? "OK" : item.level === "warn" ? "WARN" : "ERR";
+        const title = document.createElement("span");
+        title.textContent = item.title;
+        head.append(pill, title);
+        const detail = document.createElement("span");
+        detail.className = "hint";
+        detail.textContent = item.detail;
+        row.append(head, detail);
+        box.append(row);
+      }
+    };
+
+    async function loadZapretConfig() {
+      const msg = byId("zc-settings-status");
+      try {
+        const data = await getJson("/api/zapret/config");
+        renderServiceBadge(data.service_active, data.active_strategy);
+
+        const stratSel = byId("zc-strategy");
+        stratSel.replaceChildren();
+        const chosen =
+          data.settings.selected_strategy || data.active_strategy || "";
+        for (const name of data.strategies || []) {
+          const opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = name;
+          if (name === chosen) opt.selected = true;
+          stratSel.append(opt);
+        }
+
+        byId("zc-ipset-mode").value = data.settings.ipset_mode || "loaded";
+        byId("zc-youtube-ws").checked = !!data.settings.youtube_ws_enabled;
+        byId("zc-google-narrow").checked = !!data.settings.google_narrow_mode;
+        byId("zc-game-mode").value = data.settings.game_filter_mode || "all";
+        byId("zc-game-tcp").value =
+          data.settings.game_tcp_ports || "1024-65535";
+        byId("zc-game-udp").value =
+          data.settings.game_udp_ports || "1024-65535";
+
+        populateFakes(data.fakes);
+        renderDiagnostics(data.diagnostics);
+      } catch (_) {
+        if (msg)
+          msg.textContent = "Не удалось загрузить конфигурацию Zapret.";
+      }
+    }
+    void loadZapretConfig();
+
+    byId("zc-preset-default").addEventListener("click", () => {
+      byId("zc-game-tcp").value = "1024-65535";
+      byId("zc-game-udp").value = "1024-65535";
+      notify("Подставлен полный диапазон 1024-65535");
+    });
+    byId("zc-preset-rtmp").addEventListener("click", () => {
+      byId("zc-game-tcp").value = "1024-1934,1936-65535";
+      byId("zc-game-udp").value = "1024-65535";
+      notify("Порт RTMP 1935 исключён из TCP");
+    });
+
+    async function submitZapretSettings(applyService) {
+      const msg = byId("zc-settings-status");
+      const btnApply = byId("zc-btn-apply");
+      const btnSave = byId("zc-btn-save-only");
+      btnApply.disabled = true;
+      btnSave.disabled = true;
+      msg.textContent = applyService
+        ? "Применяем настройки и перезапускаем службу Zapret…"
+        : "Сохраняем профиль…";
+      try {
+        const payload = {
+          apply_service: applyService,
+          settings: {
+            selected_strategy: byId("zc-strategy").value,
+            ipset_mode: byId("zc-ipset-mode").value,
+            youtube_ws_enabled: byId("zc-youtube-ws").checked,
+            google_narrow_mode: byId("zc-google-narrow").checked,
+            game_filter_mode: byId("zc-game-mode").value,
+            game_tcp_ports: byId("zc-game-tcp").value.trim(),
+            game_udp_ports: byId("zc-game-udp").value.trim(),
+          },
+        };
+        const res = await getJson("/api/zapret/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        msg.textContent = res.message || "Готово";
+        notify(res.ok ? "Настройки сохранены" : "Ошибка применения");
+        await loadZapretConfig();
+      } catch (_) {
+        msg.textContent = "Сбой запроса к /api/zapret/config.";
+      } finally {
+        btnApply.disabled = false;
+        btnSave.disabled = false;
+      }
+    }
+
+    byId("zc-settings-form").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void submitZapretSettings(true);
+    });
+    byId("zc-btn-save-only").addEventListener("click", () => {
+      void submitZapretSettings(false);
+    });
+    byId("zc-btn-stop").addEventListener("click", async () => {
+      const msg = byId("zc-settings-status");
+      const btn = byId("zc-btn-stop");
+      btn.disabled = true;
+      msg.textContent = "Останавливаем службу Zapret…";
+      try {
+        const res = await getJson("/api/zapret/tools", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "stop_service" }),
+        });
+        msg.textContent = res.message;
+        await loadZapretConfig();
+      } catch (_) {
+        msg.textContent = "Не удалось остановить службу.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    byId("zc-btn-fakes-save").addEventListener("click", async () => {
+      const msg = byId("zc-fakes-status");
+      const btn = byId("zc-btn-fakes-save");
+      btn.disabled = true;
+      msg.textContent = "Заменяем шаблоны и перезапускаем службу…";
+      try {
+        const res = await getJson("/api/zapret/fakes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            discord_udp: byId("zc-fake-discord").value,
+            game_udp: byId("zc-fake-game").value,
+            restart_service: true,
+          }),
+        });
+        msg.textContent = res.message;
+        if (res.fakes) populateFakes(res.fakes);
+        notify(res.ok ? "Шаблоны обновлены" : "Проверьте сообщение");
+      } catch (_) {
+        msg.textContent = "Ошибка замены шаблонов.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    byId("zc-btn-probe").addEventListener("click", async () => {
+      const btn = byId("zc-btn-probe");
+      const box = byId("zc-probe-results");
+      btn.disabled = true;
+      box.replaceChildren();
+      const waitP = document.createElement("p");
+      waitP.className = "hint";
+      waitP.textContent = "Выполняется прямой TCP/TLS-опрос узлов (до 4 сек)…";
+      box.append(waitP);
+      try {
+        const res = await getJson("/api/zapret/probe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        box.replaceChildren();
+        for (const item of res.results || []) {
+          const row = document.createElement("div");
+          row.className = "zc-probe-row";
+          const left = document.createElement("div");
+          const strong = document.createElement("strong");
+          strong.textContent = item.name + " ";
+          const code = document.createElement("code");
+          code.textContent = item.host;
+          left.append(strong, code);
+          const pill = document.createElement("span");
+          pill.className = "zc-pill " + (item.ok ? "ok" : "err");
+          pill.textContent = item.status + " · " + item.latency_ms + " мс";
+          row.append(left, pill);
+          box.append(row);
+        }
+      } catch (_) {
+        box.replaceChildren();
+        const errP = document.createElement("p");
+        errP.className = "hint";
+        errP.textContent = "Не удалось выполнить проверку соединений.";
+        box.append(errP);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    byId("zc-btn-diag").addEventListener("click", async () => {
+      const btn = byId("zc-btn-diag");
+      btn.disabled = true;
+      try {
+        const data = await getJson("/api/zapret/config");
+        renderDiagnostics(data.diagnostics);
+        notify("Диагностика обновлена");
+      } catch (_) {
+        notify("Ошибка обновления диагностики");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $all("[data-zctool]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const action = btn.dataset.zctool;
+        const msg = byId("zc-tools-status");
+        btn.disabled = true;
+        msg.textContent = "Выполняется операция…";
+        try {
+          const res = await getJson("/api/zapret/tools", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action }),
+          });
+          msg.textContent = res.message;
+          notify(res.ok ? "Операция выполнена" : "Проверьте статус");
+          await loadZapretConfig();
+        } catch (_) {
+          msg.textContent = "Ошибка выполнения операции.";
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
 })();

@@ -436,6 +436,22 @@ pub fn create_web_router_with_router(
         .route("/api/status/", get(system_status_handler))
         .route("/api/rules", get(rules_list_handler).post(rules_add_handler))
         .route("/api/rules/", get(rules_list_handler).post(rules_add_handler))
+        .route(
+            "/api/zapret/config",
+            get(zapret_config_get_handler).post(zapret_config_post_handler),
+        )
+        .route(
+            "/api/zapret/fakes",
+            axum::routing::post(zapret_fakes_post_handler),
+        )
+        .route(
+            "/api/zapret/probe",
+            axum::routing::post(zapret_probe_post_handler),
+        )
+        .route(
+            "/api/zapret/tools",
+            axum::routing::post(zapret_tools_post_handler),
+        )
         .route("/", get(dashboard_handler))
         .route("/index.html", get(dashboard_handler))
         .fallback(fallback_404)
@@ -654,6 +670,360 @@ fn no_cross_origin_write(headers: &HeaderMap) -> bool {
             .strip_prefix("http://")
             .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
     })
+}
+
+fn is_loopback_admin_request(peer: Option<Extension<WebPeer>>, headers: &HeaderMap, is_write: bool) -> bool {
+    peer.is_some_and(|Extension(WebPeer(addr))| addr.ip().is_loopback())
+        && loopback_host(headers)
+        && (!is_write || no_cross_origin_write(headers))
+}
+
+#[derive(Serialize)]
+struct ZapretConfigResponse {
+    ok: bool,
+    service_active: bool,
+    active_strategy: String,
+    strategies: Vec<String>,
+    settings: crate::zapret_ctl::ZapretSettings,
+    fakes: crate::zapret_ctl::ActiveFakesStatus,
+    diagnostics: Vec<crate::zapret_ctl::DiagnosticItem>,
+}
+
+#[derive(Deserialize)]
+struct SaveZapretConfigRequest {
+    #[serde(default)]
+    apply_service: bool,
+    settings: crate::zapret_ctl::ZapretSettings,
+}
+
+#[derive(Serialize)]
+struct SimpleActionResponse {
+    ok: bool,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateFakesRequest {
+    discord_udp: Option<String>,
+    game_udp: Option<String>,
+    #[serde(default)]
+    restart_service: bool,
+}
+
+#[derive(Serialize)]
+struct UpdateFakesResponse {
+    ok: bool,
+    message: String,
+    fakes: Option<crate::zapret_ctl::ActiveFakesStatus>,
+}
+
+#[derive(Serialize)]
+struct ProbeResponse {
+    ok: bool,
+    results: Vec<crate::zapret_ctl::ProbeTargetResult>,
+}
+
+#[derive(Deserialize)]
+struct ToolActionRequest {
+    action: String,
+}
+
+async fn zapret_config_get_handler(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_admin_request(peer, &headers, false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: "Раздел управления Zapret доступен только локально через 127.0.0.1.".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    let base_dir = state.config.base_dir.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let (service_active, active_strategy) =
+            crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
+        let strategies = crate::menu::discover_zapret_strategies(&base_dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
+        let fakes = crate::zapret_ctl::inspect_active_fakes(&base_dir);
+        let diagnostics = crate::zapret_ctl::run_system_diagnostics(&base_dir);
+        ZapretConfigResponse {
+            ok: true,
+            service_active,
+            active_strategy,
+            strategies,
+            settings,
+            fakes,
+            diagnostics,
+        }
+    })
+    .await;
+
+    match resp {
+        Ok(data) => Json(data).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: format!("Внутренняя ошибка: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn zapret_config_post_handler(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+    Json(payload): Json<SaveZapretConfigRequest>,
+) -> Response {
+    if !is_loopback_admin_request(peer, &headers, true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: "Изменение конфигурации Zapret доступно только на ПК со шлюзом через 127.0.0.1.".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    let base_dir = state.config.base_dir.clone();
+    let apply_service = payload.apply_service;
+    let mut settings = payload.settings;
+
+    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        settings.save(&base_dir)?;
+        let lists_dir = base_dir.join("lists");
+        if lists_dir.is_dir() {
+            let _ = crate::zapret_ctl::prepare_runtime_lists(&base_dir, &lists_dir, &settings);
+        }
+        if apply_service {
+            let applied = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings)?;
+            Ok(format!(
+                "Профиль сохранён и служба Zapret перезапущена со стратегией [{applied}]."
+            ))
+        } else {
+            Ok("Профиль настроек сохранён в zapret_settings.json.".to_string())
+        }
+    })
+    .await;
+
+    // Invalidate contours cache so status badge updates immediately.
+    *state.contours_cache.write() = None;
+
+    match res {
+        Ok(Ok(msg)) => Json(SimpleActionResponse {
+            ok: true,
+            message: msg,
+        })
+        .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: err,
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: format!("Сбой задачи: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn zapret_fakes_post_handler(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+    Json(payload): Json<UpdateFakesRequest>,
+) -> Response {
+    if !is_loopback_admin_request(peer, &headers, true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(UpdateFakesResponse {
+                ok: false,
+                message: "Замена шаблонов доступна только через 127.0.0.1.".into(),
+                fakes: None,
+            }),
+        )
+            .into_response();
+    }
+
+    let base_dir = state.config.base_dir.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(crate::zapret_ctl::ActiveFakesStatus, String), String> {
+        let fakes = crate::zapret_ctl::update_active_fakes(
+            &base_dir,
+            payload.discord_udp.as_deref(),
+            payload.game_udp.as_deref(),
+        )?;
+        if payload.restart_service && cfg!(windows) && crate::menu::is_admin() {
+            let mut settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
+            if let Ok(strat) = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings) {
+                return Ok((
+                    fakes,
+                    format!("Шаблоны заменены, служба Zapret перезапущена [{strat}]."),
+                ));
+            }
+        }
+        Ok((
+            fakes,
+            "Активные шаблоны в папке bin/ успешно обновлены.".to_string(),
+        ))
+    })
+    .await;
+
+    *state.contours_cache.write() = None;
+
+    match res {
+        Ok(Ok((fakes, message))) => Json(UpdateFakesResponse {
+            ok: true,
+            message,
+            fakes: Some(fakes),
+        })
+        .into_response(),
+        Ok(Err(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(UpdateFakesResponse {
+                ok: false,
+                message,
+                fakes: None,
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(UpdateFakesResponse {
+                ok: false,
+                message: format!("Внутренняя ошибка: {e}"),
+                fakes: None,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn zapret_probe_post_handler(
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_loopback_admin_request(peer, &headers, true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: "Проверка соединений доступна только локально через 127.0.0.1.".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    let res = tokio::task::spawn_blocking(crate::zapret_ctl::probe_connectivity_direct).await;
+    match res {
+        Ok(results) => Json(ProbeResponse { ok: true, results }).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: format!("Ошибка теста: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn zapret_tools_post_handler(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+    Json(payload): Json<ToolActionRequest>,
+) -> Response {
+    if !is_loopback_admin_request(peer, &headers, true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: "Системные инструменты доступны только через 127.0.0.1.".into(),
+            }),
+        )
+            .into_response();
+    }
+
+    let base_dir = state.config.base_dir.clone();
+    let action = payload.action.trim().to_ascii_lowercase();
+    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        match action.as_str() {
+            "update_hosts" => {
+                let n = crate::zapret_ctl::apply_windows_hosts_update()?;
+                Ok(format!(
+                    "Файл hosts обновлён ({n} записей Discord/Telegram/BattlEye) и DNS-кэш сброшен."
+                ))
+            }
+            "clear_discord_cache" => {
+                let cleared = crate::zapret_ctl::clear_discord_caches()?;
+                Ok(format!("Готово: {}.", cleared.join(", ")))
+            }
+            "enable_tcp_timestamps" => {
+                crate::zapret_ctl::enable_tcp_timestamps()?;
+                Ok("Глобальные метки TCP Timestamps успешно включены.".to_string())
+            }
+            "stop_service" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                if crate::menu::stop_zapret_service_gracefully() {
+                    Ok("Служба Zapret остановлена.".to_string())
+                } else {
+                    Err("Не удалось остановить службу Zapret.".to_string())
+                }
+            }
+            "sync_rules" => {
+                let count = crate::menu::sync_hostlists(&base_dir)
+                    .map_err(|e| format!("Ошибка синхронизации списков: {e}"))?;
+                crate::router::RELOAD_NOTIFY.notify_waiters();
+                if cfg!(windows) && crate::menu::is_admin() {
+                    let mut settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
+                    let _ = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings);
+                }
+                Ok(format!("База доменов синхронизирована ({count} записей)."))
+            }
+            _ => Err(format!("Неизвестная операция: '{action}'")),
+        }
+    })
+    .await;
+
+    *state.contours_cache.write() = None;
+
+    match res {
+        Ok(Ok(message)) => Json(SimpleActionResponse { ok: true, message }).into_response(),
+        Ok(Err(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(SimpleActionResponse { ok: false, message }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: format!("Внутренняя ошибка: {e}"),
+            }),
+        )
+            .into_response(),
+    }
 }
 
 async fn rules_add_handler(
@@ -1016,6 +1386,11 @@ fn render_dashboard_html(
     } else {
         "<p class=\"hint\">Только просмотр. Правила можно изменить на ПК со шлюзом через адрес 127.0.0.1.</p>"
     };
+    let zapret_panel = if can_edit {
+        include_str!("dashboard/zapret_panel.html")
+    } else {
+        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret и диагностика</h3><p>Стратегии, GameFilter, YouTube WS, списки IPSet и системные инструменты</p></div></div><p class=\"hint\">Настройка службы Zapret и системных параметров доступна только непосредственно на ПК со шлюзом по адресу <code>http://127.0.0.1:8080/</code>.</p></section>"
+    };
     let state = |active| if active { "up" } else { "" };
     let state_text = |active| {
         if active {
@@ -1044,6 +1419,7 @@ fn render_dashboard_html(
             ("UP", &format_bytes_human(metrics.bytes_client_to_remote)),
             ("UPTIME", &format_uptime_human(uptime_secs)),
             ("TELEGRAM", &telegram),
+            ("ZAPRET_PANEL", zapret_panel),
             ("RULE_FORM", rule_form),
             (
                 "UPDATE_HIDDEN",
@@ -1360,5 +1736,83 @@ mod tests {
 
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_zapret_config_api_loopback_security_and_persistence() {
+        let dir = std::env::temp_dir().join(format!("ztb_web_zapret_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lists")).unwrap();
+        std::fs::create_dir_all(dir.join("presets")).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(
+            dir.join("presets").join("general (ALT14).bat"),
+            "@echo off\r\nwinws.exe --wf-tcp=80,443\r\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("bin").join("stun.bin"), b"STUN").unwrap();
+        std::fs::write(dir.join("bin").join("ACTIVE_DISCORD_UDP.bin"), b"STUN").unwrap();
+
+        let smart_router = Arc::new(crate::router::SmartRouter::new(&dir));
+        let mut config = WebConfig::default_with_port(8080);
+        config.base_dir = dir.clone();
+        let app = create_web_router_with_router(
+            Arc::new(ProxyMetrics::new()),
+            config,
+            Some(smart_router),
+        );
+
+        // LAN peer must be rejected on `/api/zapret/config`
+        let lan_get = Request::builder()
+            .uri("/api/zapret/config")
+            .header(HOST, "192.168.1.2:8080")
+            .extension(WebPeer("192.168.1.50:55000".parse().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(lan_get).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Loopback GET succeeds
+        let local_get = Request::builder()
+            .uri("/api/zapret/config")
+            .header(HOST, "127.0.0.1:8080")
+            .extension(WebPeer("127.0.0.1:55001".parse().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(local_get).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        assert!(json["strategies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "general (ALT14)"));
+        assert_eq!(json["fakes"]["active_discord_udp"], "stun.bin");
+
+        // Loopback POST (save profile without touching Windows SCM) persists `zapret_settings.json`
+        let post_save = Request::builder()
+            .method("POST")
+            .uri("/api/zapret/config")
+            .header(HOST, "127.0.0.1:8080")
+            .header("content-type", "application/json")
+            .extension(WebPeer("127.0.0.1:55002".parse().unwrap()))
+            .body(Body::from(
+                r#"{"apply_service":false,"settings":{"selected_strategy":"general (ALT14)","game_filter_mode":"tcp","game_tcp_ports":"1024-1934,1936-65535","game_udp_ports":"1024-65535","ipset_mode":"any","youtube_ws_enabled":true,"google_narrow_mode":true}}"#,
+            ))
+            .unwrap();
+        let save_resp = app.clone().oneshot(post_save).await.unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        let loaded = crate::zapret_ctl::ZapretSettings::load(&dir);
+        assert_eq!(loaded.selected_strategy, "general (ALT14)");
+        assert!(loaded.youtube_ws_enabled);
+        assert!(loaded.google_narrow_mode);
+        assert_eq!(loaded.game_tcp_ports, "1024-1934,1936-65535");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

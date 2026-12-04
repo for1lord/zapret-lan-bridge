@@ -1,0 +1,1313 @@
+//! Web Control Center backend for Zapret configuration, runtime overrides,
+//! fake payload management, proxy-isolated endpoint testing, and system diagnostics.
+
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::menu;
+use crate::win32;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub const SETTINGS_FILENAME: &str = "zapret_settings.json";
+pub const RUNTIME_IPSET_FILENAME: &str = "ipset-winws-mode.dat";
+pub const RUNTIME_GOOGLE_NARROW_FILENAME: &str = "list-google-narrow.dat";
+
+/// Domains omitted from `winws.exe`'s Google hostlist when `google_narrow_mode` is enabled,
+/// matching Flowseal 1.10.3+ so YouTube TCP 443 splits do not disrupt Google Search or static APIs.
+/// `/proxy.pac` continues to read `lists/list-google.txt` untouched for Smart TV / mobile routing.
+const GOOGLE_NARROW_EXCLUDED: &[&str] = &[
+    "google.com",
+    "www.google.com",
+    "gstatic.com",
+    "fonts.gstatic.com",
+    "storage.googleapis.com",
+    "doubleclick.net",
+    "googleadservices.com",
+    "googlesyndication.com",
+    "googletagmanager.com",
+    "googletagservices.com",
+    "googleusercontent.com",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameFilterMode {
+    Disabled,
+    All,
+    Tcp,
+    Udp,
+}
+
+impl Default for GameFilterMode {
+    fn default() -> Self {
+        Self::All
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IpsetMode {
+    Loaded,
+    None,
+    Any,
+}
+
+impl Default for IpsetMode {
+    fn default() -> Self {
+        Self::Loaded
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZapretSettings {
+    pub selected_strategy: String,
+    pub game_filter_mode: GameFilterMode,
+    pub game_tcp_ports: String,
+    pub game_udp_ports: String,
+    pub ipset_mode: IpsetMode,
+    pub youtube_ws_enabled: bool,
+    pub google_narrow_mode: bool,
+}
+
+impl Default for ZapretSettings {
+    fn default() -> Self {
+        Self {
+            selected_strategy: String::new(),
+            game_filter_mode: GameFilterMode::All,
+            game_tcp_ports: "1024-65535".to_string(),
+            game_udp_ports: "1024-65535".to_string(),
+            ipset_mode: IpsetMode::Loaded,
+            youtube_ws_enabled: false,
+            google_narrow_mode: false,
+        }
+    }
+}
+
+impl ZapretSettings {
+    pub fn load(base_dir: &Path) -> Self {
+        let path = base_dir.join(SETTINGS_FILENAME);
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+                if validate_port_spec(&parsed.game_tcp_ports).is_err() {
+                    parsed.game_tcp_ports = "1024-65535".to_string();
+                }
+                if validate_port_spec(&parsed.game_udp_ports).is_err() {
+                    parsed.game_udp_ports = "1024-65535".to_string();
+                }
+                return parsed;
+            }
+        }
+
+        // Legacy fallback: check `lists/game_filter.disabled` if `zapret_settings.json` doesn't exist yet.
+        let mut settings = Self::default();
+        if base_dir.join("lists").join("game_filter.disabled").exists() {
+            settings.game_filter_mode = GameFilterMode::Disabled;
+        }
+        settings
+    }
+
+    pub fn save(&self, base_dir: &Path) -> Result<(), String> {
+        let tcp = validate_port_spec(&self.game_tcp_ports)?;
+        let udp = validate_port_spec(&self.game_udp_ports)?;
+        let mut clean = self.clone();
+        clean.game_tcp_ports = tcp;
+        clean.game_udp_ports = udp;
+
+        let json = serde_json::to_string_pretty(&clean)
+            .map_err(|e| format!("Ошибка сериализации настроек: {e}"))?;
+        let path = base_dir.join(SETTINGS_FILENAME);
+        let tmp = base_dir.join(format!("{SETTINGS_FILENAME}.tmp"));
+        std::fs::write(&tmp, json)
+            .map_err(|e| format!("Не удалось записать настройки ({}): {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).or_else(|_| {
+            std::fs::copy(&tmp, &path)?;
+            let _ = std::fs::remove_file(&tmp);
+            Ok::<(), std::io::Error>(())
+        }).map_err(|e| format!("Не удалось сохранить настройки: {e}"))?;
+
+        // Sync legacy marker for external batch compatibility.
+        let legacy_disabled = base_dir.join("lists").join("game_filter.disabled");
+        if clean.game_filter_mode == GameFilterMode::Disabled {
+            if base_dir.join("lists").is_dir() {
+                let _ = std::fs::write(&legacy_disabled, "");
+            }
+        } else {
+            let _ = std::fs::remove_file(&legacy_disabled);
+        }
+
+        Ok(())
+    }
+
+    /// Resolves `(GameFilterTCP, GameFilterUDP)` for `winws.exe`.
+    /// Port `12` is the upstream inert placeholder that keeps disabled filters syntactically valid.
+    pub fn effective_game_ports(&self) -> (String, String) {
+        let tcp = validate_port_spec(&self.game_tcp_ports).unwrap_or_else(|_| "1024-65535".into());
+        let udp = validate_port_spec(&self.game_udp_ports).unwrap_or_else(|_| "1024-65535".into());
+        match self.game_filter_mode {
+            GameFilterMode::Disabled => ("12".to_string(), "12".to_string()),
+            GameFilterMode::All => (tcp, udp),
+            GameFilterMode::Tcp => (tcp, "12".to_string()),
+            GameFilterMode::Udp => ("12".to_string(), udp),
+        }
+    }
+}
+
+/// Validates a comma-separated list of ports or port ranges (`1024-65535`, `1024-1934,1936-65535`, `443`).
+pub fn validate_port_spec(spec: &str) -> Result<String, String> {
+    let mut normalized = Vec::new();
+    for raw_part in spec.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            let start: u16 = start_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("Некорректный начальный порт в диапазоне '{part}'"))?;
+            let end: u16 = end_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("Некорректный конечный порт в диапазоне '{part}'"))?;
+            if start == 0 || end == 0 || start > end {
+                return Err(format!("Некорректный диапазон портов '{part}' (ожидается 1..=65535 и начало <= конец)"));
+            }
+            if start == end {
+                normalized.push(start.to_string());
+            } else {
+                normalized.push(format!("{start}-{end}"));
+            }
+        } else {
+            let port: u16 = part
+                .parse()
+                .map_err(|_| format!("Некорректный номер порта '{part}'"))?;
+            if port == 0 {
+                return Err("Порт 0 недопустим".to_string());
+            }
+            normalized.push(port.to_string());
+        }
+    }
+
+    if normalized.is_empty() {
+        return Err("Укажите хотя бы один порт или диапазон (например, 1024-65535)".to_string());
+    }
+    Ok(normalized.join(","))
+}
+
+/// Materializes runtime `.dat` list overrides in `base_dir` (outside `lists/*.txt` so SmartRouter
+/// and `/proxy.pac` caches are never invalidated or altered).
+pub fn prepare_runtime_lists(
+    base_dir: &Path,
+    lists_dir: &Path,
+    settings: &ZapretSettings,
+) -> (PathBuf, PathBuf) {
+    let ipset_path = match settings.ipset_mode {
+        IpsetMode::Loaded => lists_dir.join("ipset-all.txt"),
+        IpsetMode::None => {
+            let p = base_dir.join(RUNTIME_IPSET_FILENAME);
+            let _ = std::fs::write(&p, "203.0.113.113/32\n");
+            p
+        }
+        IpsetMode::Any => {
+            let p = base_dir.join(RUNTIME_IPSET_FILENAME);
+            let _ = std::fs::write(&p, "0.0.0.0/0\n");
+            p
+        }
+    };
+
+    let google_path = if settings.google_narrow_mode {
+        let src = lists_dir.join("list-google.txt");
+        let dst = base_dir.join(RUNTIME_GOOGLE_NARROW_FILENAME);
+        let excluded: HashSet<&str> = GOOGLE_NARROW_EXCLUDED.iter().copied().collect();
+        let mut filtered = String::new();
+        if let Ok(raw) = std::fs::read_to_string(&src) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if !excluded.contains(lower.as_str()) {
+                    filtered.push_str(&lower);
+                    filtered.push('\n');
+                }
+            }
+        }
+        if filtered.is_empty() {
+            filtered.push_str("googlevideo.com\nyoutube.com\nyoutu.be\nytimg.com\n");
+        }
+        let _ = std::fs::write(&dst, filtered);
+        dst
+    } else {
+        lists_dir.join("list-google.txt")
+    };
+
+    (ipset_path, google_path)
+}
+
+/// Builds the full `winws.exe` argument string for a `.bat` preset with all `ZapretSettings` applied.
+pub fn build_strategy_args_with_settings(
+    base_dir: &Path,
+    bat_path: &Path,
+    bin_dir: &Path,
+    lists_dir: &Path,
+    settings: &ZapretSettings,
+) -> Option<String> {
+    let content = std::fs::read_to_string(bat_path).ok()?;
+
+    let bin_str = format!("{}\\", bin_dir.to_string_lossy().trim_end_matches('\\'));
+    let lists_str = format!("{}\\", lists_dir.to_string_lossy().trim_end_matches('\\'));
+    let (game_tcp, game_udp) = settings.effective_game_ports();
+    let (ipset_override, google_override) = prepare_runtime_lists(base_dir, lists_dir, settings);
+
+    let default_ipset_token = format!("{lists_str}ipset-all.txt");
+    let default_google_token = format!("{lists_str}list-google.txt");
+
+    let mut replaced = content
+        .replace("%GameFilterTCP%", &game_tcp)
+        .replace("%GameFilterUDP%", &game_udp)
+        .replace("%GameFilter%", &game_tcp)
+        .replace("%BIN%", &bin_str)
+        .replace("%LISTS%", &lists_str);
+
+    if settings.ipset_mode != IpsetMode::Loaded {
+        replaced = replaced.replace(&default_ipset_token, &ipset_override.to_string_lossy());
+    }
+    if settings.google_narrow_mode {
+        replaced = replaced.replace(&default_google_token, &google_override.to_string_lossy());
+    }
+
+    replaced = replaced.replace("\r\n", "\n");
+
+    let mut capture = false;
+    let mut winws_lines = Vec::new();
+    for line in replaced.lines() {
+        let stripped = line.trim();
+        if stripped.contains("winws.exe") {
+            capture = true;
+        }
+        if capture {
+            winws_lines.push(stripped);
+            if !stripped.ends_with('^') {
+                break;
+            }
+        }
+    }
+    if winws_lines.is_empty() {
+        return None;
+    }
+
+    let full_cmd = winws_lines.join(" ").replace('^', " ");
+    let pos = full_cmd
+        .as_bytes()
+        .windows("winws.exe".len())
+        .position(|w| w.eq_ignore_ascii_case(b"winws.exe"))?;
+    let after = full_cmd[pos + "winws.exe".len()..].trim();
+    let cleaned_after = after.trim_start_matches(|c| c == '"' || c == '\'').trim();
+    let mut collapsed = collapse_ws_preserve_quotes(cleaned_after);
+    if collapsed.is_empty() {
+        return None;
+    }
+
+    if settings.youtube_ws_enabled {
+        collapsed = inject_youtube_ws_flags(&collapsed);
+    }
+
+    Some(collapsed)
+}
+
+/// Injects `winws.exe` v1 `YouTube WS` parameters:
+/// - Global `--ipcache-hostname=1` before the first `--filter-` profile so SYN-level `wssize` works on cached Google Video IPs.
+/// - `--wssize=1:6` inside the TCP 443 Google hostlist profile (splits ServerHello without crippling TCP window scale).
+pub fn inject_youtube_ws_flags(args: &str) -> String {
+    let mut out = args.to_string();
+
+    if !out.contains("--ipcache-hostname=") {
+        if let Some(idx) = out.find("--filter-") {
+            out.insert_str(idx, "--ipcache-hostname=1 ");
+        } else {
+            out = format!("--ipcache-hostname=1 {out}");
+        }
+    }
+
+    let mut segments: Vec<String> = out.split(" --new ").map(|s| s.to_string()).collect();
+    for seg in &mut segments {
+        let is_tcp_443 = seg.contains("--filter-tcp=443") || seg.contains("--filter-tcp=80,443");
+        let is_google_list =
+            seg.contains("list-google.txt") || seg.contains(RUNTIME_GOOGLE_NARROW_FILENAME);
+        if is_tcp_443 && is_google_list && !seg.contains("--wssize=") {
+            seg.push_str(" --wssize=1:6");
+        }
+    }
+    segments.join(" --new ")
+}
+
+fn collapse_ws_preserve_quotes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_quote: Option<char> = None;
+    let mut pending_space = false;
+    for ch in input.chars() {
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            in_quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Checks whether Windows TCP timestamps are enabled (`netsh interface tcp show global`).
+pub fn check_tcp_timestamps_enabled() -> Option<bool> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut cmd = Command::new("netsh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.args(["interface", "tcp", "show", "global"]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    for line in text.lines() {
+        if line.contains("timestamps") || line.contains("отметки времени") {
+            if line.contains("enabled") || line.contains("включено") || line.contains("да") {
+                return Some(true);
+            }
+            if line.contains("disabled") || line.contains("отключено") || line.contains("нет") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Enables Windows global TCP timestamps (`netsh interface tcp set global timestamps=enabled`).
+/// Required by `tcp_ts` / `--dpi-desync-fooling=ts` strategies.
+pub fn enable_tcp_timestamps() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Настройка TCP timestamps доступна только в Windows.".to_string());
+    }
+    if !menu::is_admin() {
+        return Err("Для включения TCP timestamps требуются права Администратора.".to_string());
+    }
+    let mut cmd = Command::new("netsh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .args(["interface", "tcp", "set", "global", "timestamps=enabled"])
+        .output()
+        .map_err(|e| format!("Не удалось запустить netsh: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Команда netsh завершилась с кодом {:?}",
+            out.status.code()
+        ))
+    }
+}
+
+/// Applies `settings` and installs/restarts the `zapret` Windows service with the selected strategy.
+pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("Управление системной службой Zapret доступно только в ОС Windows.".to_string());
+    }
+    if !menu::is_admin() {
+        return Err("Требуются права Администратора (запустите шлюз от имени Администратора).".to_string());
+    }
+
+    let strategies = menu::discover_zapret_strategies(base_dir);
+    if strategies.is_empty() {
+        return Err("В папке presets не найдено ни одного .bat файла стратегии.".to_string());
+    }
+
+    let (_, current_reg_strat) = menu::get_zapret_service_status();
+    let target_query = if !settings.selected_strategy.trim().is_empty() {
+        settings.selected_strategy.trim().to_string()
+    } else if !current_reg_strat.trim().is_empty() {
+        current_reg_strat.trim().to_string()
+    } else {
+        strategies[0].0.clone()
+    };
+
+    let clean_low = target_query.to_lowercase();
+    let matched = strategies
+        .iter()
+        .find(|(name, _)| {
+            let n = name.to_lowercase();
+            n == clean_low || n == format!("general ({clean_low})")
+        })
+        .ok_or_else(|| format!("Стратегия '{target_query}' не найдена в папке presets."))?;
+
+    let selected_name = matched.0.clone();
+    let selected_bat = matched.1.clone();
+    settings.selected_strategy = selected_name.clone();
+    settings.save(base_dir)?;
+
+    // Auto-enable TCP timestamps best-effort before starting `winws.exe` (helps `ts` fooling presets).
+    let _ = enable_tcp_timestamps();
+
+    let winws_exe = [
+        base_dir.join("bin").join("winws.exe"),
+        base_dir.join("winws.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .ok_or_else(|| "Исполняемый файл bin\\winws.exe не найден.".to_string())?;
+
+    let bin_dir = winws_exe.parent().unwrap_or(base_dir);
+    let lists_dir = base_dir.join("lists");
+    if !lists_dir.is_dir() {
+        return Err(format!("Папка списков не найдена: {}", lists_dir.display()));
+    }
+
+    let parsed_args = build_strategy_args_with_settings(
+        base_dir,
+        &selected_bat,
+        bin_dir,
+        &lists_dir,
+        settings,
+    )
+    .ok_or_else(|| format!("Не удалось разобрать параметры запуска из '{}'.", selected_name))?;
+
+    let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
+
+    if !menu::stop_zapret_service_gracefully() {
+        return Err("Не удалось остановить текущую службу Zapret перед перенастройкой.".to_string());
+    }
+    if !win32::configure_zapret_service(&full_bin_path) {
+        return Err("Не удалось обновить конфигурацию службы Zapret в SCM.".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = win32::reg_set_sz(
+            win32::HKEY_LOCAL_MACHINE,
+            r"System\CurrentControlSet\Services\zapret",
+            "zapret-discord-youtube",
+            &selected_name,
+        );
+        let mut sc = Command::new("sc");
+        sc.creation_flags(CREATE_NO_WINDOW);
+        let _ = sc
+            .args([
+                "failure",
+                "zapret",
+                "reset=",
+                "86400",
+                "actions=",
+                "restart/2000/restart/5000//",
+            ])
+            .output();
+    }
+
+    if !win32::service_start("zapret") {
+        return Err("Не удалось запустить службу Zapret. Проверьте драйвер WinDivert.".to_string());
+    }
+
+    let started = (0..35).any(|_| {
+        if matches!(win32::service_state("zapret"), Ok(Some(4))) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        false
+    });
+
+    if !started {
+        return Err("Служба Zapret не перешла в состояние RUNNING.".to_string());
+    }
+
+    Ok(selected_name)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FakeBlobInfo {
+    pub filename: String,
+    pub size: u64,
+    pub sha256_short: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveFakesStatus {
+    pub available: Vec<FakeBlobInfo>,
+    pub active_discord_udp: Option<String>,
+    pub active_game_udp: Option<String>,
+}
+
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(hex::encode(digest))
+}
+
+/// Lists `.bin` payload templates in `bin/` and matches `ACTIVE_DISCORD_UDP.bin` / `ACTIVE_GAME_UDP.bin` by SHA-256.
+pub fn inspect_active_fakes(base_dir: &Path) -> ActiveFakesStatus {
+    let bin_dir = base_dir.join("bin");
+    let discord_hash = file_sha256_hex(&bin_dir.join("ACTIVE_DISCORD_UDP.bin"));
+    let game_hash = file_sha256_hex(&bin_dir.join("ACTIVE_GAME_UDP.bin"));
+
+    let mut available = Vec::new();
+    let mut active_discord_udp = None;
+    let mut active_game_udp = None;
+
+    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("bin")) != Some(true) {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            let upper = fname.to_ascii_uppercase();
+            if upper.starts_with("ACTIVE_") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let Some(full_hash) = file_sha256_hex(&path) else { continue };
+            if discord_hash.as_deref() == Some(full_hash.as_str()) {
+                active_discord_udp = Some(fname.clone());
+            }
+            if game_hash.as_deref() == Some(full_hash.as_str()) {
+                active_game_udp = Some(fname.clone());
+            }
+            available.push(FakeBlobInfo {
+                filename: fname,
+                size: meta.len(),
+                sha256_short: full_hash.chars().take(12).collect(),
+            });
+        }
+    }
+
+    available.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()));
+    ActiveFakesStatus {
+        available,
+        active_discord_udp,
+        active_game_udp,
+    }
+}
+
+fn copy_candidate_fake(bin_dir: &Path, source_name: &str, target_active: &str) -> Result<(), String> {
+    let trimmed = source_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || !trimmed.to_ascii_lowercase().ends_with(".bin")
+        || trimmed.to_ascii_uppercase().starts_with("ACTIVE_")
+    {
+        return Err(format!("Некорректное имя .bin файла: '{trimmed}'"));
+    }
+    let src = bin_dir.join(trimmed);
+    if !src.is_file() {
+        return Err(format!("Файл шаблона '{}' не найден в папке bin.", trimmed));
+    }
+    let dst = bin_dir.join(target_active);
+    std::fs::copy(&src, &dst)
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось обновить {target_active}: {e}"))
+}
+
+/// Replaces `ACTIVE_DISCORD_UDP.bin` and/or `ACTIVE_GAME_UDP.bin` from chosen templates in `bin/`.
+pub fn update_active_fakes(
+    base_dir: &Path,
+    discord_bin: Option<&str>,
+    game_bin: Option<&str>,
+) -> Result<ActiveFakesStatus, String> {
+    let bin_dir = base_dir.join("bin");
+    if !bin_dir.is_dir() {
+        return Err("Папка bin не найдена.".to_string());
+    }
+    if let Some(d) = discord_bin.filter(|s| !s.trim().is_empty()) {
+        copy_candidate_fake(&bin_dir, d, "ACTIVE_DISCORD_UDP.bin")?;
+    }
+    if let Some(g) = game_bin.filter(|s| !s.trim().is_empty()) {
+        copy_candidate_fake(&bin_dir, g, "ACTIVE_GAME_UDP.bin")?;
+    }
+    Ok(inspect_active_fakes(base_dir))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiagnosticItem {
+    pub id: String,
+    pub title: String,
+    pub level: String, // "ok" | "warn" | "error"
+    pub detail: String,
+}
+
+/// Runs non-destructive system & conflict diagnostics inspired by Flowseal `service.bat` (up to `2.0.0`).
+pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
+    let mut items = Vec::new();
+
+    if !cfg!(windows) {
+        items.push(DiagnosticItem {
+            id: "os".into(),
+            title: "Среда выполнения".into(),
+            level: "warn".into(),
+            detail: "Диагностика служб Windows и WinDivert работает в полном объёме только на ОС Windows.".into(),
+        });
+        return items;
+    }
+
+    // 1. Admin privileges
+    let admin = menu::is_admin();
+    items.push(DiagnosticItem {
+        id: "admin".into(),
+        title: "Права Администратора".into(),
+        level: if admin { "ok".into() } else { "warn".into() },
+        detail: if admin {
+            "Процесс запущен с правами Администратора (управление службой Zapret доступно).".into()
+        } else {
+            "Шлюз запущен без прав Администратора. Чтение статуса работает, но переустановка службы потребует перезапуска от имени Администратора.".into()
+        },
+    });
+
+    // 2. Base Filtering Engine (BFE)
+    let bfe_running = matches!(win32::service_state("BFE"), Ok(Some(4)));
+    items.push(DiagnosticItem {
+        id: "bfe".into(),
+        title: "Служба фильтрации BFE".into(),
+        level: if bfe_running { "ok".into() } else { "error".into() },
+        detail: if bfe_running {
+            "Служба Base Filtering Engine активна (RUNNING).".into()
+        } else {
+            "Служба BFE не запущена! Без неё драйвер WinDivert и служба Zapret работать не смогут.".into()
+        },
+    });
+
+    // 3. TCP Timestamps
+    match check_tcp_timestamps_enabled() {
+        Some(true) => items.push(DiagnosticItem {
+            id: "tcp_timestamps".into(),
+            title: "TCP Timestamps".into(),
+            level: "ok".into(),
+            detail: "Глобальные метки времени TCP включены (совместимо со всеми стратегиями).".into(),
+        }),
+        Some(false) => items.push(DiagnosticItem {
+            id: "tcp_timestamps".into(),
+            title: "TCP Timestamps".into(),
+            level: "warn".into(),
+            detail: "TCP timestamps отключены в Windows. Нажмите «Включить TCP Timestamps» для корректной работы стратегий с параметром ts.".into(),
+        }),
+        None => {}
+    }
+
+    // 4. AdGuard conflict
+    let adguard = win32::is_process_running("AdguardSvc.exe");
+    items.push(DiagnosticItem {
+        id: "adguard".into(),
+        title: "Проверка AdGuard".into(),
+        level: if adguard { "warn".into() } else { "ok".into() },
+        detail: if adguard {
+            "Обнаружен процесс AdguardSvc.exe. Сетевой драйвер AdGuard может конфликтовать с голосовыми каналами Discord и QUIC.".into()
+        } else {
+            "Конфликтующий процесс AdGuard не обнаружен.".into()
+        },
+    });
+
+    // 5. Competing WinDivert / DPI / VPN services (`GoodbyeDPI`, `HappService`, etc.)
+    let competing = [
+        ("GoodbyeDPI", "GoodbyeDPI"),
+        ("discordfix_zapret", "discordfix_zapret"),
+        ("winws1", "winws1"),
+        ("winws2", "winws2"),
+        ("HappService", "VPN HappService"),
+        ("TracSrvWrapper", "Check Point TracSrvWrapper"),
+        ("EPWD", "Check Point EPWD"),
+    ];
+    let mut active_conflicts = Vec::new();
+    for (svc, label) in competing {
+        if let Ok(Some(state)) = win32::service_state(svc) {
+            if state != 1 {
+                active_conflicts.push(label);
+            }
+        }
+    }
+
+    // Check Killer / SmartByte / Intel Connectivity via `sc query` output once.
+    let mut sc = Command::new("sc");
+    #[cfg(windows)]
+    sc.creation_flags(CREATE_NO_WINDOW);
+    if let Ok(out) = sc.arg("query").output() {
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if text.contains("killer") {
+            active_conflicts.push("Killer Network Service");
+        }
+        if text.contains("smartbyte") {
+            active_conflicts.push("SmartByte Network Service");
+        }
+        if text.contains("intel") && text.contains("connectivity") {
+            active_conflicts.push("Intel Connectivity Network Service");
+        }
+        if text.contains("happservice") && !active_conflicts.contains(&"VPN HappService") {
+            active_conflicts.push("VPN HappService");
+        }
+    }
+
+    items.push(DiagnosticItem {
+        id: "conflicts".into(),
+        title: "Конфликтующие сетевые службы".into(),
+        level: if active_conflicts.is_empty() {
+            "ok".into()
+        } else {
+            "error".into()
+        },
+        detail: if active_conflicts.is_empty() {
+            "Конфликтующих служб (Killer, SmartByte, Intel Connectivity, Check Point, HappService, GoodbyeDPI) не найдено.".into()
+        } else {
+            format!(
+                "Обнаружены активные службы, способные перехватывать трафик WinDivert: {}.",
+                active_conflicts.join(", ")
+            )
+        },
+    });
+
+    // 6. OneDrive path warning
+    let path_low = base_dir.to_string_lossy().to_ascii_lowercase();
+    if path_low.contains("onedrive") {
+        items.push(DiagnosticItem {
+            id: "onedrive".into(),
+            title: "Расположение папки".into(),
+            level: "warn".into(),
+            detail: "Папка программы находится внутри каталога OneDrive — облачная синхронизация может блокировать файлы драйвера и списков.".into(),
+        });
+    }
+
+    // 7. Hosts file check for stale hardcoded YouTube entries
+    if let Ok(windir) = std::env::var("WINDIR") {
+        let hosts_path = PathBuf::from(windir).join(r"System32\drivers\etc\hosts");
+        if let Ok(hosts_raw) = std::fs::read_to_string(&hosts_path) {
+            let has_yt = hosts_raw.lines().any(|line| {
+                let t = line.trim();
+                !t.starts_with('#')
+                    && (t.to_ascii_lowercase().contains("youtube.com")
+                        || t.to_ascii_lowercase().contains("googlevideo.com")
+                        || t.to_ascii_lowercase().contains("youtu.be"))
+            });
+            if has_yt {
+                items.push(DiagnosticItem {
+                    id: "hosts_yt".into(),
+                    title: "Файл Windows hosts (YouTube)".into(),
+                    level: "warn".into(),
+                    detail: "В файле hosts найдены ручные записи для youtube.com / googlevideo.com — устаревшие IP часто мешают загрузке видео.".into(),
+                });
+            }
+        }
+    }
+
+    items
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbeTargetResult {
+    pub name: String,
+    pub host: String,
+    pub ok: bool,
+    pub status: String,
+    pub latency_ms: u64,
+}
+
+/// Runs a fast proxy-isolated direct TCP + TLS + HTTP HEAD probe across key targets
+/// (`TcpStream` + `native_tls` connects directly to resolved socket addresses, ignoring system HTTP/PAC proxies,
+/// matching Flowseal 2.0.0's `--noproxy "*"` test isolation).
+pub fn probe_connectivity_direct() -> Vec<ProbeTargetResult> {
+    let https_targets: &[(&str, &str, &str)] = &[
+        ("Discord Web", "discord.com", "/"),
+        ("Discord Gateway", "gateway.discord.gg", "/"),
+        ("Discord CDN", "cdn.discordapp.com", "/"),
+        ("YouTube Web", "www.youtube.com", "/"),
+        ("YouTube Short", "youtu.be", "/"),
+        ("YouTube Images", "i.ytimg.com", "/"),
+        ("Google Video Redirector", "redirector.googlevideo.com", "/"),
+        ("Google Search", "www.google.com", "/"),
+        ("Cloudflare", "www.cloudflare.com", "/"),
+    ];
+
+    let mut handles = Vec::new();
+    for &(name, host, path) in https_targets {
+        let name = name.to_string();
+        let host = host.to_string();
+        let path = path.to_string();
+        handles.push(std::thread::spawn(move || probe_https_one(&name, &host, &path)));
+    }
+
+    let dns_targets: &[(&str, &str)] = &[
+        ("Cloudflare DNS (TCP :443)", "1.1.1.1"),
+        ("Google DNS (TCP :443)", "8.8.8.8"),
+    ];
+    for &(name, ip_s) in dns_targets {
+        let name = name.to_string();
+        let ip_s = ip_s.to_string();
+        handles.push(std::thread::spawn(move || probe_tcp_ip(&name, &ip_s, 443)));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(r) = h.join() {
+            results.push(r);
+        }
+    }
+    results
+}
+
+fn probe_tcp_ip(name: &str, ip_s: &str, port: u16) -> ProbeTargetResult {
+    let started = Instant::now();
+    let Ok(ip) = ip_s.parse::<IpAddr>() else {
+        return ProbeTargetResult {
+            name: name.into(),
+            host: ip_s.into(),
+            ok: false,
+            status: "IP parse error".into(),
+            latency_ms: 0,
+        };
+    };
+    let addr = SocketAddr::new(ip, port);
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(2500)) {
+        Ok(_) => ProbeTargetResult {
+            name: name.into(),
+            host: ip_s.into(),
+            ok: true,
+            status: "TCP OK".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+        Err(e) => ProbeTargetResult {
+            name: name.into(),
+            host: ip_s.into(),
+            ok: false,
+            status: format!("Timeout / {e}"),
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+fn probe_https_one(name: &str, host: &str, path: &str) -> ProbeTargetResult {
+    let started = Instant::now();
+    let addrs: Vec<SocketAddr> = match (host, 443u16).to_socket_addrs() {
+        Ok(it) => it.collect(),
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("DNS ошибка: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+
+    let Some(addr) = addrs.iter().copied().find(|a| a.is_ipv4()).or_else(|| addrs.first().copied()) else {
+        return ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: "DNS пустой ответ".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        };
+    };
+
+    let tcp = match TcpStream::connect_timeout(&addr, Duration::from_millis(3000)) {
+        Ok(s) => s,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("TCP ошибка: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+    let _ = tcp.set_read_timeout(Some(Duration::from_millis(3200)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_millis(2500)));
+
+    let connector = match native_tls::TlsConnector::new() {
+        Ok(c) => c,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("TLS init: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+
+    let mut tls = match connector.connect(host, tcp) {
+        Ok(s) => s,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("TLS сбой: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+
+    let req = format!(
+        "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n"
+    );
+    if let Err(e) = tls.write_all(req.as_bytes()) {
+        return ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: format!("Send ошибка: {e}"),
+            latency_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+
+    let mut buf = [0u8; 256];
+    match tls.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let first_line = head.lines().next().unwrap_or("TLS OK").trim();
+            let code = first_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("OK")
+                .to_string();
+            ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: true,
+                status: format!("HTTP {code}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+        Ok(_) => ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: "Пустой ответ (EOF)".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+        Err(e) => ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: format!("Read таймаут: {e}"),
+            latency_ms: started.elapsed().as_millis() as u64,
+        },
+    }
+}
+
+const MANAGED_HOSTS_BEGIN: &str = "# >>> ZAPRET-LAN-BRIDGE MANAGED HOSTS >>>";
+const MANAGED_HOSTS_END: &str = "# <<< ZAPRET-LAN-BRIDGE MANAGED HOSTS <<<";
+
+const MANAGED_HOSTS_ENTRIES: &[(&str, &str)] = &[
+    // Discord Media & Updates
+    ("162.159.138.232", "discord.com"),
+    ("162.159.137.232", "updates.discord.com"),
+    ("162.159.138.232", "media.discordapp.net"),
+    ("162.159.138.232", "images-ext-1.discordapp.net"),
+    ("162.159.138.232", "images-ext-2.discordapp.net"),
+    ("162.159.138.232", "cdn.discordapp.com"),
+    // Telegram Web & Desktop
+    ("149.154.167.220", "my.telegram.org"),
+    ("149.154.167.220", "desktop.telegram.org"),
+    ("149.154.167.220", "oauth.telegram.org"),
+    ("149.154.167.220", "core.telegram.org"),
+    ("149.154.167.220", "telegram.org"),
+    ("149.154.167.220", "t.me"),
+    ("149.154.167.220", "api.telegram.org"),
+    ("149.154.167.220", "web.telegram.org"),
+    ("149.154.167.220", "venus.web.telegram.org"),
+    ("149.154.167.220", "vesta.web.telegram.org"),
+    ("149.154.167.220", "kws2.web.telegram.org"),
+    ("149.154.167.220", "kws4.web.telegram.org"),
+    ("149.154.167.220", "zws2.web.telegram.org"),
+    ("149.154.167.220", "zws4.web.telegram.org"),
+    // BattlEye CDN
+    ("185.229.190.148", "cdn.battleye.com"),
+    ("185.229.190.148", "battleye.becdn.net"),
+];
+
+/// Pure helper that idempotently updates the managed hosts block inside `hosts` text.
+pub fn merge_managed_hosts_content(existing: &str) -> String {
+    let mut kept_lines = Vec::new();
+    let mut inside_managed = false;
+    for line in existing.replace("\r\n", "\n").lines() {
+        if line.trim() == MANAGED_HOSTS_BEGIN {
+            inside_managed = true;
+            continue;
+        }
+        if line.trim() == MANAGED_HOSTS_END {
+            inside_managed = false;
+            continue;
+        }
+        if !inside_managed {
+            kept_lines.push(line);
+        }
+    }
+
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+
+    let mut out = kept_lines.join("\r\n");
+    if !out.is_empty() {
+        out.push_str("\r\n\r\n");
+    }
+    out.push_str(MANAGED_HOSTS_BEGIN);
+    out.push_str("\r\n");
+    for &(ip, host) in MANAGED_HOSTS_ENTRIES {
+        out.push_str(ip);
+        out.push(' ');
+        out.push_str(host);
+        out.push_str("\r\n");
+    }
+    out.push_str(MANAGED_HOSTS_END);
+    out.push_str("\r\n");
+    out
+}
+
+/// Applies Discord + Telegram + BattlEye DNS entries to `%WINDIR%\System32\drivers\etc\hosts` and flushes DNS.
+pub fn apply_windows_hosts_update() -> Result<usize, String> {
+    if !cfg!(windows) {
+        return Err("Обновление системного файла hosts доступно только в Windows.".to_string());
+    }
+    if !menu::is_admin() {
+        return Err("Для записи в системный файл hosts требуются права Администратора.".to_string());
+    }
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let hosts_path = PathBuf::from(windir).join(r"System32\drivers\etc\hosts");
+    let existing = std::fs::read_to_string(&hosts_path).unwrap_or_default();
+    let updated = merge_managed_hosts_content(&existing);
+    std::fs::write(&hosts_path, updated)
+        .map_err(|e| format!("Не удалось записать {}: {e}", hosts_path.display()))?;
+
+    let mut cmd = Command::new("ipconfig");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.arg("/flushdns").output();
+
+    Ok(MANAGED_HOSTS_ENTRIES.len())
+}
+
+/// Clears `Cache`, `Code Cache`, and `GPUCache` across Discord Stable, PTB, Canary, and Development.
+pub fn clear_discord_caches() -> Result<Vec<String>, String> {
+    if !cfg!(windows) {
+        return Err("Очистка кэша клиента Discord доступна только в Windows.".to_string());
+    }
+    let appdata = std::env::var("APPDATA")
+        .map_err(|_| "Переменная окружения APPDATA не найдена.".to_string())?;
+    let root = PathBuf::from(appdata);
+
+    let editions = [
+        ("Discord.exe", "Discord Stable", "discord"),
+        ("DiscordPTB.exe", "Discord PTB", "discordptb"),
+        ("DiscordCanary.exe", "Discord Canary", "discordcanary"),
+        ("DiscordDevelopment.exe", "Discord Development", "discorddevelopment"),
+    ];
+
+    let mut cleared = Vec::new();
+    let mut found_any_install = false;
+
+    for (exe, label, folder) in editions {
+        let dir = root.join(folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        found_any_install = true;
+
+        if win32::is_process_running(exe) {
+            let mut tk = Command::new("taskkill");
+            #[cfg(windows)]
+            tk.creation_flags(CREATE_NO_WINDOW);
+            let _ = tk.args(["/IM", exe, "/F"]).output();
+            std::thread::sleep(Duration::from_millis(350));
+        }
+
+        let mut removed_subdirs = 0usize;
+        for sub in ["Cache", "Code Cache", "GPUCache"] {
+            let target = dir.join(sub);
+            if target.exists() && std::fs::remove_dir_all(&target).is_ok() {
+                removed_subdirs += 1;
+            }
+        }
+        cleared.push(format!("{label} (очищено разделов: {removed_subdirs})"));
+    }
+
+    if !found_any_install {
+        return Err("Установленные клиенты Discord в папке %APPDATA% не обнаружены.".to_string());
+    }
+
+    Ok(cleared)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_port_spec_accepts_ranges_and_rejects_bad_inputs() {
+        assert_eq!(validate_port_spec("1024-65535").unwrap(), "1024-65535");
+        assert_eq!(
+            validate_port_spec(" 1024-1934 , 1936-65535 , 443 ").unwrap(),
+            "1024-1934,1936-65535,443"
+        );
+        assert_eq!(validate_port_spec("2053-2053").unwrap(), "2053");
+        assert!(validate_port_spec("").is_err());
+        assert!(validate_port_spec("0-100").is_err());
+        assert!(validate_port_spec("5000-2000").is_err());
+        assert!(validate_port_spec("70000").is_err());
+        assert!(validate_port_spec("abc").is_err());
+    }
+
+    #[test]
+    fn test_effective_game_ports_modes() {
+        let mut s = ZapretSettings {
+            selected_strategy: String::new(),
+            game_filter_mode: GameFilterMode::All,
+            game_tcp_ports: "1024-1934,1936-65535".into(),
+            game_udp_ports: "1024-65535".into(),
+            ipset_mode: IpsetMode::Loaded,
+            youtube_ws_enabled: false,
+            google_narrow_mode: false,
+        };
+        assert_eq!(
+            s.effective_game_ports(),
+            ("1024-1934,1936-65535".into(), "1024-65535".into())
+        );
+
+        s.game_filter_mode = GameFilterMode::Tcp;
+        assert_eq!(
+            s.effective_game_ports(),
+            ("1024-1934,1936-65535".into(), "12".into())
+        );
+
+        s.game_filter_mode = GameFilterMode::Udp;
+        assert_eq!(s.effective_game_ports(), ("12".into(), "1024-65535".into()));
+
+        s.game_filter_mode = GameFilterMode::Disabled;
+        assert_eq!(s.effective_game_ports(), ("12".into(), "12".into()));
+    }
+
+    #[test]
+    fn test_build_strategy_args_applies_ws_ipset_and_google_narrow_without_touching_lists() {
+        let tmp = std::env::temp_dir().join(format!("ztb_ctl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join("bin");
+        let lists_dir = tmp.join("lists");
+        let presets_dir = tmp.join("presets");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&lists_dir).unwrap();
+        std::fs::create_dir_all(&presets_dir).unwrap();
+
+        let orig_google = "youtube.com\ngooglevideo.com\ngoogle.com\nwww.google.com\ngstatic.com\n";
+        std::fs::write(lists_dir.join("list-google.txt"), orig_google).unwrap();
+        std::fs::write(lists_dir.join("ipset-all.txt"), "1.2.3.0/24\n").unwrap();
+
+        let bat = presets_dir.join("general (ALT14).bat");
+        std::fs::write(
+            &bat,
+            "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^\r\n--filter-tcp=443 --hostlist=\"%LISTS%list-google.txt\" --dpi-desync=fake,multidisorder --new ^\r\n--filter-udp=%GameFilterUDP% --ipset=\"%LISTS%ipset-all.txt\" --dpi-desync=fake\r\n",
+        )
+        .unwrap();
+
+        let settings = ZapretSettings {
+            selected_strategy: "general (ALT14)".into(),
+            game_filter_mode: GameFilterMode::Tcp,
+            game_tcp_ports: "1024-1934,1936-65535".into(),
+            game_udp_ports: "1024-65535".into(),
+            ipset_mode: IpsetMode::Any,
+            youtube_ws_enabled: true,
+            google_narrow_mode: true,
+        };
+
+        let args =
+            build_strategy_args_with_settings(&tmp, &bat, &bin_dir, &lists_dir, &settings).unwrap();
+        assert!(args.contains("--ipcache-hostname=1 --filter-tcp=443"));
+        assert!(args.contains("--wssize=1:6"));
+        assert!(args.contains("--wf-tcp=80,443,1024-1934,1936-65535"));
+        assert!(args.contains("--wf-udp=443,12"));
+        assert!(args.contains(RUNTIME_IPSET_FILENAME));
+        assert!(args.contains(RUNTIME_GOOGLE_NARROW_FILENAME));
+
+        // Ensure original `lists/list-google.txt` is completely untouched for `/proxy.pac`!
+        assert_eq!(
+            std::fs::read_to_string(lists_dir.join("list-google.txt")).unwrap(),
+            orig_google
+        );
+        let narrow = std::fs::read_to_string(tmp.join(RUNTIME_GOOGLE_NARROW_FILENAME)).unwrap();
+        assert!(narrow.contains("youtube.com"));
+        assert!(narrow.contains("googlevideo.com"));
+        assert!(!narrow.contains("google.com"));
+        assert!(!narrow.contains("gstatic.com"));
+
+        let ipset_any = std::fs::read_to_string(tmp.join(RUNTIME_IPSET_FILENAME)).unwrap();
+        assert_eq!(ipset_any.trim(), "0.0.0.0/0");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_merge_managed_hosts_is_idempotent() {
+        let base = "127.0.0.1 localhost\r\n";
+        let once = merge_managed_hosts_content(base);
+        let twice = merge_managed_hosts_content(&once);
+        assert_eq!(once, twice);
+        assert!(twice.contains("127.0.0.1 localhost"));
+        assert!(twice.contains("updates.discord.com"));
+        assert!(twice.contains("desktop.telegram.org"));
+    }
+
+    #[test]
+    fn test_active_fakes_matching_and_replacement() {
+        let tmp = std::env::temp_dir().join(format!("ztb_fakes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        std::fs::write(bin.join("stun.bin"), b"STUN_ONE").unwrap();
+        std::fs::write(bin.join("stun2.bin"), b"STUN_TWO").unwrap();
+        std::fs::write(bin.join("ACTIVE_DISCORD_UDP.bin"), b"STUN_ONE").unwrap();
+        std::fs::write(bin.join("ACTIVE_GAME_UDP.bin"), b"STUN_TWO").unwrap();
+
+        let status = inspect_active_fakes(&tmp);
+        assert_eq!(status.available.len(), 2);
+        assert_eq!(status.active_discord_udp.as_deref(), Some("stun.bin"));
+        assert_eq!(status.active_game_udp.as_deref(), Some("stun2.bin"));
+
+        let updated = update_active_fakes(&tmp, Some("stun2.bin"), Some("stun.bin")).unwrap();
+        assert_eq!(updated.active_discord_udp.as_deref(), Some("stun2.bin"));
+        assert_eq!(updated.active_game_udp.as_deref(), Some("stun.bin"));
+        assert!(update_active_fakes(&tmp, Some("../evil.bin"), None).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,143 @@
+<section class="panel zapret-center" id="zapret-center" aria-labelledby="zapret-center-title">
+  <div class="panel-head">
+    <span class="tile accent"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg></span>
+    <div>
+      <h3 id="zapret-center-title">Управление Zapret и диагностика</h3>
+      <p>Стратегии, GameFilter, YouTube WS, списки IPSet, активные фейки и инструменты ПК</p>
+    </div>
+    <span class="badge" id="zc-service-badge">Загрузка…</span>
+  </div>
+
+  <div class="zc-tabs" role="tablist" aria-label="Разделы настроек Zapret">
+    <button type="button" class="zc-tab" data-zctab="main" aria-selected="true">Стратегия и режимы</button>
+    <button type="button" class="zc-tab" data-zctab="fakes" aria-selected="false">Активные фейки (.bin)</button>
+    <button type="button" class="zc-tab" data-zctab="diag" aria-selected="false">Проверка и диагностика</button>
+    <button type="button" class="zc-tab" data-zctab="tools" aria-selected="false">Инструменты системы</button>
+  </div>
+
+  <div class="zc-pane" id="zc-pane-main">
+    <form id="zc-settings-form" class="zc-grid">
+      <div class="zc-card">
+        <h4>Профиль стратегии и фильтрация списков</h4>
+        <label class="zc-label">Стратегия Zapret (папка <code>presets</code>)
+          <select id="zc-strategy"></select>
+        </label>
+        <label class="zc-label">Режим списка IPSet (<code>winws.exe</code>)
+          <select id="zc-ipset-mode">
+            <option value="loaded">Loaded — основная база подсетей (33 300+ CIDR)</option>
+            <option value="none">None — отключить фильтрацию по IPSet</option>
+            <option value="any">Any — применять ко всем внешним IP (0.0.0.0/0)</option>
+          </select>
+        </label>
+        <label class="zc-check">
+          <input type="checkbox" id="zc-youtube-ws">
+          <span><strong>YouTube WS</strong> — кеширование имён хостов и нарезка окна ServerHello (<code>--ipcache-hostname=1 --wssize=1:6</code>)</span>
+        </label>
+        <label class="zc-check">
+          <input type="checkbox" id="zc-google-narrow">
+          <span><strong>Узкий список Google</strong> — исключить <code>google.com</code> и <code>gstatic.com</code> из десинхронизации ПК (без влияния на <code>/proxy.pac</code>)</span>
+        </label>
+      </div>
+
+      <div class="zc-card">
+        <h4>Игровой фильтр (GameFilter)</h4>
+        <label class="zc-label">Режим игровых портов
+          <select id="zc-game-mode">
+            <option value="all">TCP + UDP (включён полностью)</option>
+            <option value="tcp">Только TCP</option>
+            <option value="udp">Только UDP</option>
+            <option value="disabled">Отключён</option>
+          </select>
+        </label>
+        <label class="zc-label">Диапазоны портов TCP
+          <input type="text" id="zc-game-tcp" placeholder="1024-65535" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="zc-label">Диапазоны портов UDP
+          <input type="text" id="zc-game-udp" placeholder="1024-65535" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="zc-presets">
+          <button type="button" class="button secondary zc-mini" id="zc-preset-default">Стандарт (1024-65535)</button>
+          <button type="button" class="button secondary zc-mini" id="zc-preset-rtmp">Стриминг без RTMP 1935</button>
+        </div>
+      </div>
+
+      <div class="zc-actions-bar">
+        <button type="submit" class="button primary" id="zc-btn-apply">Сохранить и применить к службе Zapret</button>
+        <button type="button" class="button secondary" id="zc-btn-save-only">Только сохранить профиль</button>
+        <button type="button" class="button secondary" id="zc-btn-stop">Остановить службу Zapret</button>
+      </div>
+    </form>
+    <p class="hint" id="zc-settings-status" role="status"></p>
+  </div>
+
+  <div class="zc-pane" id="zc-pane-fakes" hidden>
+    <div class="zc-grid">
+      <div class="zc-card">
+        <h4>Подмена активных UDP-шаблонов</h4>
+        <p class="hint">Выберите бинарный слепок из папки <code>bin/</code> для замены <code>ACTIVE_DISCORD_UDP.bin</code> и <code>ACTIVE_GAME_UDP.bin</code>.</p>
+        <label class="zc-label">Шаблон для Discord Voice / STUN (<code>ACTIVE_DISCORD_UDP.bin</code>)
+          <select id="zc-fake-discord"></select>
+        </label>
+        <label class="zc-label">Шаблон для игровых протоколов (<code>ACTIVE_GAME_UDP.bin</code>)
+          <select id="zc-fake-game"></select>
+        </label>
+        <div class="zc-presets">
+          <button type="button" class="button primary" id="zc-btn-fakes-save">Заменить шаблоны и перезапустить Zapret</button>
+        </div>
+        <p class="hint" id="zc-fakes-status" role="status"></p>
+      </div>
+      <div class="zc-card">
+        <h4>Доступные пакеты в папке <code>bin/</code></h4>
+        <ul class="zc-blob-list" id="zc-blob-list"></ul>
+      </div>
+    </div>
+  </div>
+
+  <div class="zc-pane" id="zc-pane-diag" hidden>
+    <div class="zc-grid">
+      <div class="zc-card">
+        <div class="zc-row-between">
+          <h4>Прямой тест соединений (без системного прокси)</h4>
+          <button type="button" class="button primary zc-mini" id="zc-btn-probe">Запустить тест</button>
+        </div>
+        <p class="hint">Проверяет прямой TCP + TLS 1.2/1.3 рукопожатие и HTTP-ответ до узлов YouTube, Discord, Google и Cloudflare.</p>
+        <div class="zc-probe-list" id="zc-probe-results"><p class="hint">Нажмите «Запустить тест» для проверки доступности узлов.</p></div>
+      </div>
+
+      <div class="zc-card">
+        <div class="zc-row-between">
+          <h4>Диагностика среды и конфликтов</h4>
+          <button type="button" class="button secondary zc-mini" id="zc-btn-diag">Обновить проверку</button>
+        </div>
+        <p class="hint">Поиск конфликтующих драйверов (AdGuard, Killer, SmartByte, Check Point, HappService, GoodbyeDPI), BFE и TCP Timestamps.</p>
+        <div class="zc-diag-list" id="zc-diag-results"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="zc-pane" id="zc-pane-tools" hidden>
+    <div class="zc-tools-grid">
+      <div class="zc-card">
+        <h4>Системный файл Windows <code>hosts</code></h4>
+        <p class="hint">Прописывает актуальные IP-адреса для Discord (CDN, обновления, медиа), Telegram Web/Desktop и BattlEye со сбросом DNS-кэша.</p>
+        <button type="button" class="button secondary" data-zctool="update_hosts">Обновить записи hosts + Flush DNS</button>
+      </div>
+      <div class="zc-card">
+        <h4>Очистка кэша клиентов Discord</h4>
+        <p class="hint">Закрывает клиент и очищает разделы <code>Cache</code>, <code>Code Cache</code> и <code>GPUCache</code> в версиях Stable, PTB, Canary и Development.</p>
+        <button type="button" class="button secondary" data-zctool="clear_discord_cache">Очистить кэш Discord</button>
+      </div>
+      <div class="zc-card">
+        <h4>Глобальные метки TCP Timestamps</h4>
+        <p class="hint">Включает параметр <code>netsh interface tcp set global timestamps=enabled</code>, нужный стратегиям с модификатором <code>ts</code>.</p>
+        <button type="button" class="button secondary" data-zctool="enable_tcp_timestamps">Включить TCP Timestamps</button>
+      </div>
+      <div class="zc-card">
+        <h4>Синхронизация базы доменов</h4>
+        <p class="hint">Объединяет упакованную базу маршрутизации со списками <code>lists/list-general.txt</code> и перезапускает службу Zapret.</p>
+        <button type="button" class="button secondary" data-zctool="sync_rules">Синхронизировать списки</button>
+      </div>
+    </div>
+    <p class="hint" id="zc-tools-status" role="status"></p>
+  </div>
+</section>

@@ -642,6 +642,14 @@ fn preserve_user_state_in_stage(base_dir: &Path, stage_root: &Path) {
         let _ = std::fs::copy(&secret, stage_root.join("tg_secret.txt"));
     }
 
+    let settings = base_dir.join(crate::zapret_ctl::SETTINGS_FILENAME);
+    if settings.is_file() {
+        let _ = std::fs::copy(
+            &settings,
+            stage_root.join(crate::zapret_ctl::SETTINGS_FILENAME),
+        );
+    }
+
     for fname in [
         "list-general-user.txt",
         "list-exclude-user.txt",
