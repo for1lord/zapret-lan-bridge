@@ -18,7 +18,15 @@ jobs:
       - name: Update the Rust toolchain
         run: rustup update stable
       - name: Unit tests
-        run: cargo test --locked --lib --bins
+        shell: pwsh
+        run: |
+          $out = cargo test --locked --lib --bins 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) {
+            $errLine = ($out -split "`r?`n" | Where-Object { $_ -match "error|FAILED|panicked" } | Select-Object -First 8) -join " | "
+            Write-Host "::error title=CargoTest::$errLine"
+            exit 1
+          }
       - name: Build Windows x64 executable
         env:
           RUSTFLAGS: -C target-feature=+crt-static
