@@ -7,6 +7,7 @@ use zapret_tv_bridge_rs::{logger, menu, metrics, proxy, router, socks5};
 /// for minimal memory footprint (7-12 MB) on Windows IOCP.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_dir = get_base_dir();
+    menu::unblock_package_executables(&base_dir);
     let args: Vec<String> = std::env::args().collect();
 
     // 1. Help & Version
