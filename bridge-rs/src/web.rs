@@ -1626,7 +1626,7 @@ mod tests {
             Some(Arc::new(crate::router::SmartRouter::new("."))),
         );
         for (peer, host, show_link, edit) in [
-            ("192.168.1.55:12345", "192.168.1.2:8080", true, false),
+            ("[fd00::99]:12345", "192.168.1.2:8080", true, false),
             ("[fd00::42]:12345", "bridge.lan:8080", true, false),
             ("192.168.1.2:12345", "192.168.1.2:8080", true, true),
             ("127.0.0.1:12345", "192.168.1.2:8080", true, true),
