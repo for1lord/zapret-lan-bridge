@@ -1184,7 +1184,11 @@ async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> 
     let can_edit = state.router.is_some()
         && peer.is_some_and(|addr| is_same_host_ip(addr.ip(), &state.config.default_ip))
         && same_machine_host(req.headers(), &state.config.default_ip);
-    let secret = if local_host && peer.is_some_and(crate::access::peer_allowed) {
+    let secret = if local_host
+        && peer.is_some_and(|addr| {
+            crate::access::peer_allowed(addr) || is_same_host_ip(addr.ip(), &state.config.default_ip)
+        })
+    {
         state.config.tg_secret.as_str()
     } else {
         ""
