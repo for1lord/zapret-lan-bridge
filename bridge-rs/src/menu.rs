@@ -319,16 +319,18 @@ pub fn is_startup_enabled() -> bool {
 
     #[cfg(windows)]
     {
-        if win32::reg_value_exists(
-            win32::HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            "ZapretTVBridge",
-        ) || win32::reg_value_exists(
-            win32::HKEY_LOCAL_MACHINE,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            "ZapretTVBridge",
-        ) {
-            return true;
+        for value_name in ["ZapretTVBridge", "Zapret_TV_Bridge", "ZapretBridge"] {
+            if win32::reg_value_exists(
+                win32::HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                value_name,
+            ) || win32::reg_value_exists(
+                win32::HKEY_LOCAL_MACHINE,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                value_name,
+            ) {
+                return true;
+            }
         }
     }
 
@@ -379,6 +381,38 @@ pub fn stop_zapret_service_gracefully() -> bool {
     }
 }
 
+/// Strips NTFS `Zone.Identifier` ("Mark of the Web") streams from `base_dir` executables
+/// and scripts so Windows Attachment Manager (`WScript.Shell` / ShellExecute) never shows
+/// an "Open File - Security Warning" confirmation dialog at Windows logon.
+pub fn unblock_package_executables(base_dir: &Path) {
+    let mut dirs = vec![base_dir.to_path_buf(), base_dir.join("bin"), base_dir.join("presets")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "exe" | "dll" | "sys" | "bat" | "cmd" | "vbs") {
+                let ads = format!("{}:Zone.Identifier", path.to_string_lossy());
+                let _ = std::fs::remove_file(&ads);
+            }
+        }
+    }
+}
+
 /// Removes all legacy and current autostart / Task Scheduler entries for Zapret Bridge.
 pub fn cleanup_legacy_startup_entries(base_dir: &Path) {
     let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -395,16 +429,18 @@ pub fn cleanup_legacy_startup_entries(base_dir: &Path) {
 
     #[cfg(windows)]
     {
-        win32::reg_delete_value(
-            win32::HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            "ZapretTVBridge",
-        );
-        win32::reg_delete_value(
-            win32::HKEY_LOCAL_MACHINE,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            "ZapretTVBridge",
-        );
+        for value_name in ["ZapretTVBridge", "Zapret_TV_Bridge", "ZapretBridge"] {
+            win32::reg_delete_value(
+                win32::HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                value_name,
+            );
+            win32::reg_delete_value(
+                win32::HKEY_LOCAL_MACHINE,
+                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                value_name,
+            );
+        }
     }
 
     for task_name in ["Zapret_TV_Bridge", "ZapretTVBridge"] {
@@ -416,6 +452,14 @@ pub fn cleanup_legacy_startup_entries(base_dir: &Path) {
 
     let _ = std::fs::remove_file(&shortcut_path);
     let _ = std::fs::remove_file(&startup_vbs);
+    if let Ok(entries) = std::fs::read_dir(&startup_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("zapret") && name.contains("bridge") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     let _ = std::fs::remove_file(&vbs_path);
     let _ = std::fs::remove_file(&repo_vbs);
 }
@@ -1196,6 +1240,7 @@ pub fn cmd_remove_all(base_dir: &Path) -> bool {
 
 /// Starts the bridge and waits for the spawned process to report readiness.
 pub fn cmd_start(base_dir: &Path) -> bool {
+    unblock_package_executables(base_dir);
     if let (true, Some(pid)) = is_bridge_running(base_dir) {
         println!("[i] Zapret TV Bridge уже запущен в фоне [PID: {pid}].");
         return true;
@@ -1428,7 +1473,9 @@ pub fn cmd_toggle_startup(base_dir: &Path) {
     cmd_startup(!enabled, base_dir);
 }
 
-/// Configures silent Admin-VBS Windows logon autostart for Zapret service and Bridge daemon.
+/// Configures silent Windows logon autostart for Zapret service and Bridge daemon.
+/// Registers a direct Task Scheduler `CreateProcess` action (no `WScript.Shell` / `ShellExecute`)
+/// and clears NTFS `Zone.Identifier` streams so Windows never shows an `.exe` confirmation dialog.
 pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
     if !cfg!(windows) || !is_admin() {
         eprintln!("[!] Для настройки автозапуска нужна Windows и права администратора.");
@@ -1445,17 +1492,7 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
         return ok;
     }
 
-    let local_appdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    if local_appdata.trim().is_empty() {
-        eprintln!("[!] Не найден каталог LOCALAPPDATA для скрипта автозапуска.");
-        return false;
-    }
-    let target_dir = PathBuf::from(&local_appdata).join("ZapretTVBridge");
-    if let Err(e) = std::fs::create_dir_all(&target_dir) {
-        eprintln!("[!] Не удалось создать {}: {e}", target_dir.display());
-        return false;
-    }
-    let vbs_path = target_dir.join("bridge_autostart.vbs");
+    unblock_package_executables(base_dir);
 
     let Ok(exe) = std::env::current_exe() else {
         eprintln!("[!] Не удалось определить путь к шлюзу.");
@@ -1469,36 +1506,17 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
         .args(["config", "zapret", "depend=", "BFE/Tcpip"])
         .output();
 
-    let norm_base = base_dir
-        .to_string_lossy()
-        .trim_end_matches('\\')
-        .replace('"', "\"\"");
-    let norm_exe = exe.to_string_lossy().replace('"', "\"\"");
-    let vbs_content = format!(
-        "' Zapret TV & Mobile Bridge -- Silent Admin AutoStart Launcher\r\n\
-         Option Explicit\r\n\
-         Dim fso, shell, curDir, exePath\r\n\
-         Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n\
-         Set shell = CreateObject(\"WScript.Shell\")\r\n\
-         curDir = \"{norm_base}\"\r\n\
-         exePath = \"{norm_exe}\"\r\n\
-         If Not fso.FolderExists(curDir) Or Not fso.FileExists(exePath) Then WScript.Quit\r\n\
-         shell.CurrentDirectory = curDir\r\n\
-         On Error Resume Next\r\n\
-         shell.Run \"sc start zapret\", 0, False\r\n\
-         shell.Run \"\"\"\" & exePath & \"\"\" --daemon\", 0, False\r\n"
-    );
-    if let Err(e) = std::fs::write(&vbs_path, vbs_content.as_bytes()) {
-        eprintln!("[!] Не удалось записать {}: {e}", vbs_path.display());
-        return false;
-    }
-
-    let action = format!("wscript.exe \"{}\"", vbs_path.display());
+    // Launch `ZapretTVBridge.exe --start` directly via Task Scheduler (`CreateProcess`,
+    // `SYSTEM` account, `ONLOGON`). Unlike `wscript.exe` + `WScript.Shell.Run`, Task Scheduler
+    // does not go through `ShellExecuteEx` / Attachment Manager, so Windows never displays an
+    // "Open File - Security Warning" or UAC confirmation dialog on reboot, and `--start` spawns
+    // `--daemon` with `CREATE_NO_WINDOW` (zero console flash).
+    let action = format!("\"{}\" --start", exe.display());
     let mut task = Command::new("schtasks");
     #[cfg(windows)]
     task.creation_flags(CREATE_NO_WINDOW);
-    if !command_succeeded(
-        task.args([
+    let registered = task
+        .args([
             "/create",
             "/tn",
             "Zapret_TV_Bridge",
@@ -1506,16 +1524,39 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
             &action,
             "/sc",
             "onlogon",
+            "/ru",
+            "SYSTEM",
             "/rl",
             "highest",
             "/f",
-        ]),
-        "Создание задачи автозапуска",
-    ) {
+        ])
+        .output()
+        .is_ok_and(|out| out.status.success())
+        || {
+            let mut fallback = Command::new("schtasks");
+            #[cfg(windows)]
+            fallback.creation_flags(CREATE_NO_WINDOW);
+            command_succeeded(
+                fallback.args([
+                    "/create",
+                    "/tn",
+                    "Zapret_TV_Bridge",
+                    "/tr",
+                    &action,
+                    "/sc",
+                    "onlogon",
+                    "/rl",
+                    "highest",
+                    "/f",
+                ]),
+                "Создание задачи автозапуска",
+            )
+        };
+    if !registered {
         return false;
     }
     let _ = win32::service_start("zapret");
-    println!("[+] Тихий автозапуск (Админ-VBS) включён при входе в Windows.");
+    println!("[+] Тихий автозапуск включён при входе в Windows (без окон подтверждения).");
     cmd_start(base_dir)
 }
 
@@ -2212,5 +2253,24 @@ mod tests {
         assert!(exp.iter().any(|v| v == "enable-quic@2"));
         assert!(!exp.iter().any(|v| v == "enable-quic@1"));
         assert!(exp.iter().any(|v| v == "other-flag@1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_unblock_package_executables_strips_zone_identifier_ads() {
+        let dir = std::env::temp_dir().join(format!("ztb_unblock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let dummy_exe = bin.join("dummy.exe");
+        std::fs::write(&dummy_exe, b"MZ").unwrap();
+        let ads = format!("{}:Zone.Identifier", dummy_exe.to_string_lossy());
+        if std::fs::write(&ads, b"[ZoneTransfer]\r\nZoneId=3\r\n").is_ok() {
+            assert!(std::fs::metadata(&ads).is_ok());
+            unblock_package_executables(&dir);
+            assert!(std::fs::metadata(&ads).is_err());
+            assert!(dummy_exe.is_file());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
