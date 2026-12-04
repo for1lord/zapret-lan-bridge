@@ -994,7 +994,6 @@ async fn zapret_tools_post_handler(
             "sync_rules" => {
                 let count = crate::menu::sync_hostlists(&base_dir)
                     .map_err(|e| format!("Ошибка синхронизации списков: {e}"))?;
-                crate::router::RELOAD_NOTIFY.notify_waiters();
                 if cfg!(windows) && crate::menu::is_admin() {
                     let mut settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
                     let _ = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings);

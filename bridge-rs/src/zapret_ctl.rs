@@ -1058,9 +1058,10 @@ const MANAGED_HOSTS_ENTRIES: &[(&str, &str)] = &[
 
 /// Pure helper that idempotently updates the managed hosts block inside `hosts` text.
 pub fn merge_managed_hosts_content(existing: &str) -> String {
+    let normalized = existing.replace("\r\n", "\n");
     let mut kept_lines = Vec::new();
     let mut inside_managed = false;
-    for line in existing.replace("\r\n", "\n").lines() {
+    for line in normalized.lines() {
         if line.trim() == MANAGED_HOSTS_BEGIN {
             inside_managed = true;
             continue;
