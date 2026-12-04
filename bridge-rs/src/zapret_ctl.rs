@@ -398,7 +398,7 @@ pub fn check_tcp_timestamps_enabled() -> Option<bool> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd.args(["interface", "tcp", "show", "global"]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
     for line in text.lines() {
         if line.contains("timestamps") || line.contains("отметки времени") {
             if line.contains("enabled") || line.contains("включено") || line.contains("да") {
@@ -1264,10 +1264,12 @@ mod tests {
             orig_google
         );
         let narrow = std::fs::read_to_string(tmp.join(RUNTIME_GOOGLE_NARROW_FILENAME)).unwrap();
-        assert!(narrow.contains("youtube.com"));
-        assert!(narrow.contains("googlevideo.com"));
-        assert!(!narrow.contains("google.com"));
-        assert!(!narrow.contains("gstatic.com"));
+        let narrow_lines: Vec<&str> = narrow.lines().collect();
+        assert!(narrow_lines.contains(&"youtube.com"));
+        assert!(narrow_lines.contains(&"googlevideo.com"));
+        assert!(!narrow_lines.contains(&"google.com"));
+        assert!(!narrow_lines.contains(&"www.google.com"));
+        assert!(!narrow_lines.contains(&"gstatic.com"));
 
         let ipset_any = std::fs::read_to_string(tmp.join(RUNTIME_IPSET_FILENAME)).unwrap();
         assert_eq!(ipset_any.trim(), "0.0.0.0/0");
