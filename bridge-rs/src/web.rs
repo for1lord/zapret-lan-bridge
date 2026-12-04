@@ -638,7 +638,24 @@ async fn rules_list_handler(State(state): State<Arc<WebState>>) -> Response {
 #[derive(Clone, Copy)]
 struct WebPeer(std::net::SocketAddr);
 
-fn loopback_host(headers: &HeaderMap) -> bool {
+fn is_same_host_ip(ip: std::net::IpAddr, default_ip: &str) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || default_ip.parse::<std::net::IpAddr>() == Ok(std::net::IpAddr::V4(v4))
+                || crate::access::local_ipv4_addrs().contains(&v4)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_same_host_ip(std::net::IpAddr::V4(v4), default_ip))
+                || default_ip.parse::<std::net::IpAddr>() == Ok(std::net::IpAddr::V6(v6))
+        }
+    }
+}
+
+fn same_machine_host(headers: &HeaderMap, default_ip: &str) -> bool {
     let mut values = headers.get_all(HOST).iter();
     let first = values.next().and_then(|value| value.to_str().ok());
     values.next().is_none()
@@ -650,7 +667,7 @@ fn loopback_host(headers: &HeaderMap) -> bool {
                     || host
                         .trim_matches(['[', ']'])
                         .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
+                        .is_ok_and(|ip| is_same_host_ip(ip, default_ip))
             })
 }
 
@@ -672,9 +689,14 @@ fn no_cross_origin_write(headers: &HeaderMap) -> bool {
     })
 }
 
-fn is_loopback_admin_request(peer: Option<Extension<WebPeer>>, headers: &HeaderMap, is_write: bool) -> bool {
-    peer.is_some_and(|Extension(WebPeer(addr))| addr.ip().is_loopback())
-        && loopback_host(headers)
+fn is_local_admin_request(
+    peer: Option<Extension<WebPeer>>,
+    headers: &HeaderMap,
+    default_ip: &str,
+    is_write: bool,
+) -> bool {
+    peer.is_some_and(|Extension(WebPeer(addr))| is_same_host_ip(addr.ip(), default_ip))
+        && same_machine_host(headers, default_ip)
         && (!is_write || no_cross_origin_write(headers))
 }
 
@@ -733,12 +755,12 @@ async fn zapret_config_get_handler(
     peer: Option<Extension<WebPeer>>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_loopback_admin_request(peer, &headers, false) {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, false) {
         return (
             StatusCode::FORBIDDEN,
             Json(SimpleActionResponse {
                 ok: false,
-                message: "Раздел управления Zapret доступен только локально через 127.0.0.1.".into(),
+                message: "Раздел управления Zapret доступен только в браузере на самом ПК со шлюзом.".into(),
             }),
         )
             .into_response();
@@ -786,12 +808,12 @@ async fn zapret_config_post_handler(
     headers: HeaderMap,
     Json(payload): Json<SaveZapretConfigRequest>,
 ) -> Response {
-    if !is_loopback_admin_request(peer, &headers, true) {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
         return (
             StatusCode::FORBIDDEN,
             Json(SimpleActionResponse {
                 ok: false,
-                message: "Изменение конфигурации Zapret доступно только на ПК со шлюзом через 127.0.0.1.".into(),
+                message: "Изменение конфигурации Zapret доступно только в браузере на самом ПК со шлюзом.".into(),
             }),
         )
             .into_response();
@@ -852,12 +874,12 @@ async fn zapret_fakes_post_handler(
     headers: HeaderMap,
     Json(payload): Json<UpdateFakesRequest>,
 ) -> Response {
-    if !is_loopback_admin_request(peer, &headers, true) {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
         return (
             StatusCode::FORBIDDEN,
             Json(UpdateFakesResponse {
                 ok: false,
-                message: "Замена шаблонов доступна только через 127.0.0.1.".into(),
+                message: "Замена шаблонов доступна только в браузере на самом ПК со шлюзом.".into(),
                 fakes: None,
             }),
         )
@@ -918,15 +940,16 @@ async fn zapret_fakes_post_handler(
 }
 
 async fn zapret_probe_post_handler(
+    State(state): State<Arc<WebState>>,
     peer: Option<Extension<WebPeer>>,
     headers: HeaderMap,
 ) -> Response {
-    if !is_loopback_admin_request(peer, &headers, true) {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
         return (
             StatusCode::FORBIDDEN,
             Json(SimpleActionResponse {
                 ok: false,
-                message: "Проверка соединений доступна только локально через 127.0.0.1.".into(),
+                message: "Проверка соединений доступна только в браузере на самом ПК со шлюзом.".into(),
             }),
         )
             .into_response();
@@ -952,12 +975,12 @@ async fn zapret_tools_post_handler(
     headers: HeaderMap,
     Json(payload): Json<ToolActionRequest>,
 ) -> Response {
-    if !is_loopback_admin_request(peer, &headers, true) {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
         return (
             StatusCode::FORBIDDEN,
             Json(SimpleActionResponse {
                 ok: false,
-                message: "Системные инструменты доступны только через 127.0.0.1.".into(),
+                message: "Системные инструменты доступны только в браузере на самом ПК со шлюзом.".into(),
             }),
         )
             .into_response();
@@ -1032,17 +1055,14 @@ async fn rules_add_handler(
     Json(payload): Json<AddRuleRequest>,
 ) -> Response {
     // The peer comes from the accepted socket, not from forwarded headers.
-    if !peer.is_some_and(|Extension(WebPeer(addr))| addr.ip().is_loopback())
-        || !loopback_host(&headers)
-        || !no_cross_origin_write(&headers)
-    {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
         return (
             StatusCode::FORBIDDEN,
             Json(AddRuleResponse {
                 ok: false,
                 domain: String::new(),
                 mode: payload.mode,
-                message: "Изменение правил доступно только на ПК со шлюзом через 127.0.0.1.".into(),
+                message: "Изменение правил доступно только в браузере на самом ПК со шлюзом.".into(),
             }),
         )
             .into_response();
@@ -1162,9 +1182,13 @@ async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> 
     let (host, port, local_host) = dashboard_host(req.headers(), &state.config);
     let peer = req.extensions().get::<WebPeer>().map(|peer| peer.0);
     let can_edit = state.router.is_some()
-        && peer.is_some_and(|addr| addr.ip().is_loopback())
-        && loopback_host(req.headers());
-    let secret = if local_host && peer.is_some_and(crate::access::peer_allowed) {
+        && peer.is_some_and(|addr| is_same_host_ip(addr.ip(), &state.config.default_ip))
+        && same_machine_host(req.headers(), &state.config.default_ip);
+    let secret = if local_host
+        && peer.is_some_and(|addr| {
+            crate::access::peer_allowed(addr) || is_same_host_ip(addr.ip(), &state.config.default_ip)
+        })
+    {
         state.config.tg_secret.as_str()
     } else {
         ""
@@ -1383,12 +1407,12 @@ fn render_dashboard_html(
     let rule_form = if can_edit {
         include_str!("dashboard/rules.html")
     } else {
-        "<p class=\"hint\">Только просмотр. Правила можно изменить на ПК со шлюзом через адрес 127.0.0.1.</p>"
+        "<p class=\"hint\">Только просмотр с внешнего устройства. Добавлять правила можно прямо на этой же панели, открыв её в браузере на самом ПК со шлюзом.</p>"
     };
     let zapret_panel = if can_edit {
         include_str!("dashboard/zapret_panel.html")
     } else {
-        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret и диагностика</h3><p>Стратегии, GameFilter, YouTube WS, списки IPSet и системные инструменты</p></div></div><p class=\"hint\">Настройка службы Zapret и системных параметров доступна только непосредственно на ПК со шлюзом по адресу <code>http://127.0.0.1:8080/</code>.</p></section>"
+        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret и диагностика</h3><p>Стратегии, GameFilter, YouTube WS, списки IPSet и системные инструменты</p></div></div><p class=\"hint\">Режим просмотра с другого устройства в сети. Чтобы менять стратегии и системные параметры, откройте этот же адрес в браузере на самом компьютере со шлюзом.</p></section>"
     };
     let state = |active| if active { "up" } else { "" };
     let state_text = |active| {
@@ -1606,8 +1630,10 @@ mod tests {
             Some(Arc::new(crate::router::SmartRouter::new("."))),
         );
         for (peer, host, show_link, edit) in [
-            ("127.0.0.1:12345", "192.168.1.2:8080", true, false),
+            ("[fd00::99]:12345", "192.168.1.2:8080", true, false),
             ("[fd00::42]:12345", "bridge.lan:8080", true, false),
+            ("192.168.1.2:12345", "192.168.1.2:8080", true, true),
+            ("127.0.0.1:12345", "192.168.1.2:8080", true, true),
             ("127.0.0.1:12345", "127.0.0.1:8080", true, true),
             ("203.0.113.3:12345", "192.168.1.2:8080", false, false),
             ("127.0.0.1:12345", "unsafe'hostname.lan:8080", false, false),
@@ -1754,6 +1780,7 @@ mod tests {
 
         let smart_router = Arc::new(crate::router::SmartRouter::new(&dir));
         let mut config = WebConfig::default_with_port(8080);
+        config.default_ip = "192.168.1.2".into();
         config.base_dir = dir.clone();
         let app = create_web_router_with_router(
             Arc::new(ProxyMetrics::new()),
@@ -1761,7 +1788,7 @@ mod tests {
             Some(smart_router),
         );
 
-        // LAN peer must be rejected on `/api/zapret/config`
+        // External LAN device (e.g. phone/TV at 192.168.1.50) must be rejected on `/api/zapret/config`
         let lan_get = Request::builder()
             .uri("/api/zapret/config")
             .header(HOST, "192.168.1.2:8080")
@@ -1773,14 +1800,14 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // Loopback GET succeeds
-        let local_get = Request::builder()
+        // Same-PC browser opening the primary site (`http://192.168.1.2:8080/`) succeeds!
+        let same_pc_lan_get = Request::builder()
             .uri("/api/zapret/config")
-            .header(HOST, "127.0.0.1:8080")
-            .extension(WebPeer("127.0.0.1:55001".parse().unwrap()))
+            .header(HOST, "192.168.1.2:8080")
+            .extension(WebPeer("192.168.1.2:55001".parse().unwrap()))
             .body(Body::empty())
             .unwrap();
-        let resp = app.clone().oneshot(local_get).await.unwrap();
+        let resp = app.clone().oneshot(same_pc_lan_get).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1792,13 +1819,13 @@ mod tests {
             .any(|v| v == "general (ALT14)"));
         assert_eq!(json["fakes"]["active_discord_udp"], "stun.bin");
 
-        // Loopback POST (save profile without touching Windows SCM) persists `zapret_settings.json`
+        // Same-PC POST via the single LAN site (`http://192.168.1.2:8080`) persists `zapret_settings.json`
         let post_save = Request::builder()
             .method("POST")
             .uri("/api/zapret/config")
-            .header(HOST, "127.0.0.1:8080")
+            .header(HOST, "192.168.1.2:8080")
             .header("content-type", "application/json")
-            .extension(WebPeer("127.0.0.1:55002".parse().unwrap()))
+            .extension(WebPeer("192.168.1.2:55002".parse().unwrap()))
             .body(Body::from(
                 r#"{"apply_service":false,"settings":{"selected_strategy":"general (ALT14)","game_filter_mode":"tcp","game_tcp_ports":"1024-1934,1936-65535","game_udp_ports":"1024-65535","ipset_mode":"any","youtube_ws_enabled":true,"google_narrow_mode":true}}"#,
             ))
