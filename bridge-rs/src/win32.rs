@@ -652,6 +652,7 @@ pub fn system_pac_url() -> Option<String> {
 /// proxy is published on the LAN, which is exactly the "slow page load" symptom.
 #[cfg(windows)]
 pub fn set_system_pac(url: &str) -> bool {
+    #[link(name = "wininet")]
     extern "system" {
         fn InternetSetOptionW(
             hInternet: *mut std::ffi::c_void,
@@ -678,6 +679,7 @@ pub fn set_system_pac(url: &str) -> bool {
 /// Removes the PAC URL and forces direct connections (the pre-v1.38 behaviour on the gateway PC).
 #[cfg(windows)]
 pub fn clear_system_proxy() -> bool {
+    #[link(name = "wininet")]
     extern "system" {
         fn InternetSetOptionW(
             hInternet: *mut std::ffi::c_void,
