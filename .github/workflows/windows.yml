@@ -18,21 +18,7 @@ jobs:
       - name: Update the Rust toolchain
         run: rustup update stable
       - name: Unit tests
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          cargo test --locked --lib --bins 2>&1 | Tee-Object -FilePath cargo-test.log
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            $lines = Get-Content cargo-test.log
-            $interesting = $lines | Select-String -Pattern 'error(\[|:)|panicked|assertion|failures:|---- .* stdout ----|left:|right:' -Context 0,2
-            foreach ($m in ($interesting | Select-Object -First 40)) {
-              $text = ($m.ToString() -replace '%', '%25' -replace '\r', '%0D' -replace '\n', '%0A')
-              if ($text.Length -gt 900) { $text = $text.Substring(0, 900) }
-              Write-Output "::error title=cargo test::$text"
-            }
-          }
-          exit $code
+        run: cargo test --locked --lib --bins
       - name: Build Windows x64 executable
         env:
           RUSTFLAGS: -C target-feature=+crt-static
