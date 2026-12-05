@@ -1345,7 +1345,7 @@ mod tests {
         std::fs::write(lists_dir.join("list-exclude.txt"), "ok.com\n").unwrap();
         let with_exclude =
             build_strategy_args_with_settings(&tmp, &bat, &bin_dir, &lists_dir, &settings).unwrap();
-        let exclude_last = with_exclude.split(" --new ").next_back().unwrap();
+        let exclude_last = with_exclude.split(" --new ").last().unwrap();
         assert!(exclude_last.contains("--hostlist-auto="));
         assert!(exclude_last.contains("--hostlist-exclude="));
 
