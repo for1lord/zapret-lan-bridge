@@ -100,10 +100,12 @@ jobs:
           gh release download v1.24 --repo $env:GITHUB_REPOSITORY --pattern 'zapret-lan-bridge-v1.24.zip' --output $base
           if ($LASTEXITCODE -ne 0) { throw 'Unable to download the base distribution' }
           $manifest = Get-Content Cargo.toml -Raw
-          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+\.\d+)(?:\.0)?"') { throw 'Cannot read release version' }
+          # 1.39.0 -> "v1.39" (major.minor tags stay stable), 1.39.1 -> "v1.39.1".
+          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') { throw 'Cannot read release version' }
+          $tagVersion = if ($Matches[3] -eq '0') { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).$($Matches[2]).$($Matches[3])" }
           ../scripts/package-windows.ps1 -BaseZip $base `
             -BridgeExe 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' `
-            -OutputZip "../dist/zapret-lan-bridge-v$($Matches[1]).zip"
+            -OutputZip "../dist/zapret-lan-bridge-v$tagVersion.zip"
       - name: Verify packaged dashboard and default Telegram engine
         if: github.event_name == 'push'
         shell: pwsh
@@ -219,7 +221,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $zips = @(Get-ChildItem -LiteralPath release -File -Filter '*.zip')
-          if ($zips.Count -ne 1 -or $zips[0].BaseName -notmatch '^zapret-lan-bridge-(v\d+\.\d+)$') {
+          if ($zips.Count -ne 1 -or $zips[0].BaseName -notmatch '^zapret-lan-bridge-(v\d+\.\d+(?:\.\d+)?)$') {
             throw 'Unexpected release ZIP name'
           }
           $tag = $Matches[1]
