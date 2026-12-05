@@ -230,6 +230,7 @@ jobs:
             Write-Host 'The release is published or targets a different commit; no assets were changed'
             exit 0
           }
-          $zip = $zips[0].FullName
-          gh release upload $tag $zip --repo $env:GITHUB_REPOSITORY
+          $assets = @(Get-ChildItem -LiteralPath release -File)
+          $paths = @($assets | ForEach-Object { $_.FullName })
+          gh release upload $tag @paths --clobber --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Could not attach files to the release draft' }
