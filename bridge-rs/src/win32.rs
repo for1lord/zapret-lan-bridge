@@ -635,6 +635,77 @@ pub fn reg_delete_value(root: isize, subkey: &str, value_name: &str) -> bool {
     }
 }
 
+/// Registry key holding the per-user WinINET proxy configuration.
+pub const INTERNET_SETTINGS_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+/// Reads the PAC URL currently configured for the Windows user, if any.
+pub fn system_pac_url() -> Option<String> {
+    reg_get_sz(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoConfigURL")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Points the Windows system proxy (WinINET: Edge, Chrome, Yandex, Steam, launchers) at a PAC URL.
+///
+/// `AutoDetect` is disabled on purpose: WPAD probing adds a delay to every request when no
+/// proxy is published on the LAN, which is exactly the "slow page load" symptom.
+#[cfg(windows)]
+pub fn set_system_pac(url: &str) -> bool {
+    extern "system" {
+        fn InternetSetOptionW(
+            hInternet: *mut std::ffi::c_void,
+            dwOption: u32,
+            lpBuffer: *mut std::ffi::c_void,
+            dwBufferLength: u32,
+        ) -> i32;
+    }
+    // INTERNET_OPTION_SETTINGS_CHANGED = 39, INTERNET_OPTION_REFRESH = 37
+    let written = reg_set_sz(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoConfigURL", url);
+    if written {
+        reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoDetect", 0);
+        reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyEnable", 0);
+        reg_delete_value(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyServer");
+        reg_delete_value(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyOverride");
+        unsafe {
+            InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+            InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+        }
+    }
+    written
+}
+
+/// Removes the PAC URL and forces direct connections (the pre-v1.38 behaviour on the gateway PC).
+#[cfg(windows)]
+pub fn clear_system_proxy() -> bool {
+    extern "system" {
+        fn InternetSetOptionW(
+            hInternet: *mut std::ffi::c_void,
+            dwOption: u32,
+            lpBuffer: *mut std::ffi::c_void,
+            dwBufferLength: u32,
+        ) -> i32;
+    }
+    reg_delete_value(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoConfigURL");
+    reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoDetect", 0);
+    let disabled = reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyEnable", 0);
+    unsafe {
+        InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+        InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+    }
+    disabled
+}
+
+#[cfg(not(windows))]
+pub fn set_system_pac(_url: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn clear_system_proxy() -> bool {
+    false
+}
+
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]

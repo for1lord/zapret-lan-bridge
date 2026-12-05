@@ -1126,6 +1126,15 @@ main {
   margin-top: 2px;
   accent-color: var(--accent-primary);
 }
+.zc-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+.zc-hint:empty {
+  display: none;
+}
 .zc-presets {
   display: flex;
   flex-wrap: wrap;

@@ -1390,6 +1390,11 @@ pub fn cmd_stop(base_dir: &Path) -> bool {
     if !bridge_stopped {
         return false;
     }
+    // A stopped bridge cannot serve `proxy.pac`, so leaving the PC pointed at it would look like
+    // "the internet broke". Clearing the PAC keeps the stop reversible and offline-safe.
+    if crate::system_proxy::is_enabled(base_dir) {
+        let _ = win32::clear_system_proxy();
+    }
     let tg_stopped = stop_tg_processes(base_dir);
     let _ = std::fs::remove_file(base_dir.join("tv_proxy.ip"));
     if tg_stopped {
@@ -1677,19 +1682,37 @@ pub fn cmd_firewall() -> bool {
 }
 
 pub fn cmd_fix_proxy() {
+    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    cmd_fix_proxy_at(&base_dir);
+}
+
+/// Toggles the opt-in PC PAC proxy from the command line.
+pub fn cmd_set_pc_proxy(base_dir: &Path, enabled: bool) -> bool {
+    let port = std::env::var("BRIDGE_PROXY_ADDR")
+        .ok()
+        .and_then(|addr| addr.rsplit(':').next()?.parse::<u16>().ok())
+        .unwrap_or(8080);
+    match crate::system_proxy::set_enabled(base_dir, port, enabled) {
+        Ok(msg) => {
+            println!("[+] {msg}");
+            true
+        }
+        Err(err) => {
+            eprintln!("[!] {err}");
+            false
+        }
+    }
+}
+
+/// Same as [`cmd_fix_proxy`], with an explicit installation directory.
+pub fn cmd_fix_proxy_at(base_dir: &Path) {
+    // Clears the opt-in PC PAC switch too, so the daemon cannot re-apply it on the next start.
+    if crate::system_proxy::is_enabled(base_dir) {
+        let _ = std::fs::remove_file(base_dir.join(crate::system_proxy::FLAG_FILE));
+    }
     #[cfg(windows)]
     {
-        win32::reg_delete_value(
-            win32::HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "AutoConfigURL",
-        );
-        win32::reg_set_dword(
-            win32::HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-            "ProxyEnable",
-            0,
-        );
+        win32::clear_system_proxy();
     }
 
     println!("[+] Системный прокси Windows очищен (прямое подключение).");

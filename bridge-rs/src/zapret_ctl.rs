@@ -351,11 +351,20 @@ pub fn build_strategy_args_with_settings(
 ///    "unknown host that may be blocked" case — so existing behaviour is untouched.
 ///
 /// The profile watches `lists/list-general-user.txt` (`--hostlist` + `--hostlist-auto` on the same
-/// file, like upstream `<HOSTLIST>` mode) and desynchronises hosts as soon as they are learned with
-/// the same proven `fake,multidisorder` trick the presets use. Fake payloads are inherited from the
-/// previous profile by `winws.exe` itself, so they stay valid `bin\*.bin` files of this package and
-/// no extra file filter is needed here. `list-exclude*.txt` / `ipset-exclude*.txt` are honoured,
-/// and UDP traffic is not touched.
+/// file, like upstream `<HOSTLIST>` mode) and desynchronises hosts as soon as they are learned.
+/// Fake payloads are inherited from the previous profile by `winws.exe` itself, so they stay valid
+/// `bin\\*.bin` files of this package and no extra file filter is needed here.
+/// `list-exclude*.txt` / `ipset-exclude*.txt` are honoured, and UDP traffic is not touched.
+///
+/// Two deliberate choices keep auto-detection from breaking a site that already works:
+///  * the desync is a plain `multisplit` with `--dpi-desync-split-pos=1` — the same trick the
+///    working preset profiles use. The earlier `fake,multidisorder` + `midsld` + `badseq` +
+///    `repeats=6` chain is far more aggressive: it corrupts subdomains that used to answer
+///    normally, so a page kept loading its HTML while every image/CDN host stalled;
+///  * `--filter-tcp=80,443,8443` also covers the alternate HTTPS ports sites use for assets.
+///
+/// The observer is a last-resort fallback, so the fail threshold is raised to 5 in a 120 s window:
+/// one flaky CDN host no longer means "the domain is blocked".
 pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
     if args.contains("--hostlist-auto=") {
         return args.to_string();
@@ -363,10 +372,10 @@ pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
 
     let lists_str = format!("{}\\", lists_dir.to_string_lossy().trim_end_matches('\\'));
     let user_list = format!("{lists_str}list-general-user.txt");
-    let mut extra = format!("--filter-tcp=80,443 --hostlist=\"{user_list}\"");
+    let mut extra = format!("--filter-tcp=80,443,8443 --hostlist=\"{user_list}\"");
     extra.push_str(&format!(" --hostlist-auto=\"{user_list}\""));
-    extra.push_str(" --hostlist-auto-fail-threshold=3");
-    extra.push_str(" --hostlist-auto-fail-time=60");
+    extra.push_str(" --hostlist-auto-fail-threshold=5");
+    extra.push_str(" --hostlist-auto-fail-time=120");
     extra.push_str(" --hostlist-auto-retrans-threshold=3");
     for name in [
         "list-exclude.txt",
@@ -383,10 +392,8 @@ pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
             extra.push_str(&format!(" {flag}=\"{lists_str}{name}\""));
         }
     }
-    extra.push_str(" --dpi-desync=fake,multidisorder");
-    extra.push_str(" --dpi-desync-split-pos=1,midsld");
-    extra.push_str(" --dpi-desync-fooling=badseq");
-    extra.push_str(" --dpi-desync-repeats=6");
+    extra.push_str(" --dpi-desync=multisplit");
+    extra.push_str(" --dpi-desync-split-pos=1");
 
     let trimmed = args.trim_end();
     if trimmed.is_empty() {
@@ -1328,13 +1335,13 @@ mod tests {
         assert!(args.contains(RUNTIME_IPSET_FILENAME));
         assert!(args.contains(RUNTIME_GOOGLE_NARROW_FILENAME));
         assert!(args.contains("--hostlist-auto="));
-        assert!(args.contains("--hostlist-auto-fail-threshold=3"));
+        assert!(args.contains("--hostlist-auto-fail-threshold=5"));
         // The detector is appended as the LAST profile: preset profile order stays untouched, so
         // the `--ipset=` strategies are not shadowed by an auto profile earlier in the chain.
         let segs: Vec<&str> = args.split(" --new ").collect();
         assert_eq!(segs.len(), 5);
         let last = segs.last().unwrap();
-        assert!(last.contains("--filter-tcp=80,443") && last.contains("--hostlist-auto="));
+        assert!(last.contains("--filter-tcp=80,443,8443") && last.contains("--hostlist-auto="));
         for seg in &segs[..segs.len() - 1] {
             assert!(
                 !seg.contains("--hostlist-auto="),
@@ -1405,19 +1412,23 @@ mod tests {
         assert_eq!(injected.matches("--hostlist-auto=").count(), 1);
         assert!(injected.starts_with(args), "existing strategies must stay intact");
         let last = *segs.last().unwrap();
-        assert!(last.contains("--filter-tcp=80,443"));
+        assert!(last.contains("--filter-tcp=80,443,8443"));
         assert!(last.contains("list-general-user.txt"));
-        assert!(last.contains("--hostlist-auto-fail-threshold=3"));
-        assert!(last.contains("--hostlist-auto-fail-time=60"));
+        assert!(last.contains("--hostlist-auto-fail-threshold=5"));
+        assert!(last.contains("--hostlist-auto-fail-time=120"));
         assert!(last.contains("--hostlist-auto-retrans-threshold=3"));
         assert!(last.contains("--hostlist-exclude="), "exclusions must be honoured");
         assert!(last.contains("list-exclude.txt"));
         // Same file as `--hostlist` so learned hosts are desynchronised on the next attempt.
         assert!(last.contains("--hostlist=\"") && last.contains("--hostlist-auto=\""));
-        assert!(last.contains("--dpi-desync=fake,multidisorder"));
-        assert!(last.contains("--dpi-desync-split-pos=1,midsld"));
-        assert!(last.contains("--dpi-desync-fooling=badseq"));
-        assert!(last.contains("--dpi-desync-repeats=6"));
+        // A mild desync identical to the working preset profiles: no `multidisorder`, no
+        // `midsld`, no `badseq`, no repeats, so a resolved subdomain cannot be corrupted.
+        assert!(last.contains("--dpi-desync=multisplit"));
+        assert!(last.contains("--dpi-desync-split-pos=1"));
+        assert!(!last.contains("multidisorder"));
+        assert!(!last.contains("midsld"));
+        assert!(!last.contains("badseq"));
+        assert!(!last.contains("--dpi-desync-repeats"));
         assert!(!segs[0].contains("--hostlist-auto="), "UDP profile stays unchanged");
 
         // Idempotent: already-configured arguments are not extended twice.

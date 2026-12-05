@@ -48,8 +48,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return command_result(menu::cmd_firewall());
     }
     if args.iter().any(|a| a == "--fix-proxy") {
-        menu::cmd_fix_proxy();
+        menu::cmd_fix_proxy_at(&base_dir);
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--pc-proxy-enable") {
+        return command_result(menu::cmd_set_pc_proxy(&base_dir, true));
+    }
+    if args.iter().any(|a| a == "--pc-proxy-disable") {
+        return command_result(menu::cmd_set_pc_proxy(&base_dir, false));
     }
     if args
         .iter()
@@ -212,6 +218,8 @@ fn print_help() {
     println!("  --startup-disable  Disable Windows Startup");
     println!("  --firewall         Configure Windows Firewall rules");
     println!("  --fix-proxy        Reset Windows system proxy");
+    println!("  --pc-proxy-enable  Route this PC through the gateway PAC (like a phone)");
+    println!("  --pc-proxy-disable Turn the PC PAC proxy off (direct + winws only)");
     println!(
         "  --optimize-browsers Enable multi-threaded parallel downloading in Chromium browsers"
     );
@@ -445,6 +453,12 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
             tg_addr
         ),
     );
+
+    // Re-apply the opt-in PC PAC proxy. `restore_network_defaults.bat`, group policies and
+    // third-party cleaners reset `AutoConfigURL`, and the proxy port can change between runs.
+    if std::env::var_os("BRIDGE_PROXY_ADDR").is_none() {
+        zapret_tv_bridge_rs::system_proxy::sync_on_start(&base_dir, http_addr.port());
+    }
 
     // Periodic housekeeping: 2 MB log auto-rotation + expired DNS cache pruning
     zapret_tv_bridge_rs::updater::trigger_background_update_check();

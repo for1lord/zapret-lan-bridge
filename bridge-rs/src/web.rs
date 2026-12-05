@@ -709,13 +709,21 @@ struct ZapretConfigResponse {
     settings: crate::zapret_ctl::ZapretSettings,
     fakes: crate::zapret_ctl::ActiveFakesStatus,
     diagnostics: Vec<crate::zapret_ctl::DiagnosticItem>,
+    /// Opt-in: the gateway PC itself uses `http://127.0.0.1:<port>/proxy.pac`.
+    pc_proxy_enabled: bool,
+    pc_proxy_active: bool,
+    pc_proxy_pac_url: String,
 }
 
 #[derive(Deserialize)]
 struct SaveZapretConfigRequest {
     #[serde(default)]
     apply_service: bool,
+    #[serde(default)]
     settings: crate::zapret_ctl::ZapretSettings,
+    /// Omitted by older dashboards: keep the current PC proxy mode untouched.
+    #[serde(default)]
+    pc_proxy_enabled: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -767,6 +775,7 @@ async fn zapret_config_get_handler(
     }
 
     let base_dir = state.config.base_dir.clone();
+    let proxy_port = state.config.proxy_port;
     let resp = tokio::task::spawn_blocking(move || {
         let (service_active, active_strategy) =
             crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
@@ -785,6 +794,9 @@ async fn zapret_config_get_handler(
             settings,
             fakes,
             diagnostics,
+            pc_proxy_enabled: crate::system_proxy::is_enabled(&base_dir),
+            pc_proxy_active: crate::system_proxy::is_active(proxy_port),
+            pc_proxy_pac_url: crate::system_proxy::pac_url(proxy_port),
         }
     })
     .await;
@@ -821,6 +833,8 @@ async fn zapret_config_post_handler(
 
     let base_dir = state.config.base_dir.clone();
     let apply_service = payload.apply_service;
+    let proxy_port = state.config.proxy_port;
+    let pc_proxy_enabled = payload.pc_proxy_enabled;
     let mut settings = payload.settings;
 
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
@@ -829,14 +843,29 @@ async fn zapret_config_post_handler(
         if lists_dir.is_dir() {
             let _ = crate::zapret_ctl::prepare_runtime_lists(&base_dir, &lists_dir, &settings);
         }
-        if apply_service {
-            let applied = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings)?;
-            Ok(format!(
-                "Профиль сохранён и служба Zapret перезапущена со стратегией [{applied}]."
-            ))
-        } else {
-            Ok("Профиль настроек сохранён в zapret_settings.json.".to_string())
+        // The PC system proxy is independent of the `winws.exe` service, so it is applied even
+        // when the user only saves settings without restarting Zapret.
+        let mut pc_proxy_msg = None;
+        if let Some(enabled) = pc_proxy_enabled {
+            if enabled != crate::system_proxy::is_enabled(&base_dir) {
+                pc_proxy_msg = Some(crate::system_proxy::set_enabled(
+                    &base_dir,
+                    proxy_port,
+                    enabled,
+                )?);
+            }
         }
+        let mut message = if apply_service {
+            let applied = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings)?;
+            format!("Профиль сохранён и служба Zapret перезапущена со стратегией [{applied}].")
+        } else {
+            "Профиль настроек сохранён в zapret_settings.json.".to_string()
+        };
+        if let Some(extra) = pc_proxy_msg {
+            message.push(' ');
+            message.push_str(&extra);
+        }
+        Ok(message)
     })
     .await;
 
@@ -1853,6 +1882,14 @@ mod tests {
         let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["settings"]["hostlist_auto_enabled"], true);
+        // The PC PAC proxy is reported separately from the winws settings: the dashboard needs
+        // both the persisted flag and whether Windows actually applies it.
+        assert_eq!(json["pc_proxy_enabled"], false);
+        assert_eq!(
+            json["pc_proxy_pac_url"],
+            format!("http://127.0.0.1:{}/proxy.pac", 8080)
+        );
+        assert!(json["pc_proxy_active"].is_boolean());
 
         // Explicit opt-out is persisted and reflected on reload.
         let post_off = Request::builder()

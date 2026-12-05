@@ -328,6 +328,19 @@
           byId("zc-hostlist-auto").checked =
             data.settings.hostlist_auto_enabled !== false;
         }
+        if (byId("zc-pc-proxy")) {
+          byId("zc-pc-proxy").checked = !!data.pc_proxy_enabled;
+        }
+        const pcHint = byId("zc-pc-proxy-hint");
+        if (pcHint) {
+          pcHint.textContent = data.pc_proxy_active
+            ? "Windows сейчас использует PAC: " + data.pc_proxy_pac_url
+            : data.pc_proxy_enabled
+              ? "Флаг включён, но Windows ещё не применил PAC (" +
+                data.pc_proxy_pac_url +
+                "). Сохраните настройки ещё раз."
+              : "Windows использует прямое подключение: трафик ПК идёт только через winws.exe.";
+        }
         byId("zc-game-mode").value = data.settings.game_filter_mode || "all";
         byId("zc-game-tcp").value =
           data.settings.game_tcp_ports || "1024-65535";
@@ -366,6 +379,9 @@
       try {
         const payload = {
           apply_service: applyService,
+          pc_proxy_enabled: byId("zc-pc-proxy")
+            ? byId("zc-pc-proxy").checked
+            : null,
           settings: {
             selected_strategy: byId("zc-strategy").value,
             ipset_mode: byId("zc-ipset-mode").value,
