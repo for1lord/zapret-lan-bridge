@@ -345,7 +345,7 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
 
     // Automatically ensure Zapret service is started if installed (skip in isolated custom-addr tests)
     if std::env::var_os("BRIDGE_PROXY_ADDR").is_none() {
-        menu::ensure_zapret_service_running();
+        menu::sync_zapret_service_for_base_dir(&base_dir);
     }
 
     if !is_daemon {

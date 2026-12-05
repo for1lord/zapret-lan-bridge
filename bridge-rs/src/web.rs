@@ -1838,6 +1838,38 @@ mod tests {
         assert!(loaded.youtube_ws_enabled);
         assert!(loaded.google_narrow_mode);
         assert_eq!(loaded.game_tcp_ports, "1024-1934,1936-65535");
+        // Partial payload without `hostlist_auto_enabled` keeps automatic discovery enabled.
+        assert!(loaded.hostlist_auto_enabled);
+
+        // GET exposes the flag so the dashboard checkbox reflects the persisted state.
+        let get_cfg = Request::builder()
+            .uri("/api/zapret/config")
+            .header(HOST, "192.168.1.2:8080")
+            .extension(WebPeer("192.168.1.2:55003".parse().unwrap()))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get_cfg).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["settings"]["hostlist_auto_enabled"], true);
+
+        // Explicit opt-out is persisted and reflected on reload.
+        let post_off = Request::builder()
+            .method("POST")
+            .uri("/api/zapret/config")
+            .header(HOST, "192.168.1.2:8080")
+            .header("content-type", "application/json")
+            .extension(WebPeer("192.168.1.2:55004".parse().unwrap()))
+            .body(Body::from(
+                r#"{"apply_service":false,"settings":{"selected_strategy":"general (ALT14)","hostlist_auto_enabled":false}}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(post_off).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(!crate::zapret_ctl::ZapretSettings::load(&dir).hostlist_auto_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

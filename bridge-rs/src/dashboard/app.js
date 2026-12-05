@@ -152,27 +152,30 @@
   void readStatus();
 
   async function readRules() {
-    const lists = await getJson("/api/rules");
-    for (const key of ["target", "exclude"]) {
-      const list = byId("rules-" + key);
-      list.replaceChildren();
-      for (const domain of lists[key].length ? lists[key] : ["Нет правил"]) {
-        const item = document.createElement("li");
-        item.textContent = domain;
-        list.append(item);
+    try {
+      const lists = await getJson("/api/rules");
+      for (const key of ["target", "exclude"]) {
+        const list = byId("rules-" + key);
+        list.replaceChildren();
+        for (const domain of lists[key].length ? lists[key] : ["Нет правил"]) {
+          const item = document.createElement("li");
+          item.textContent = domain;
+          list.append(item);
+        }
       }
+      byId("rules-list").hidden = false;
+      return true;
+    } catch (_) {
+      return false;
     }
-    byId("rules-list").hidden = false;
   }
   const status = byId("rule-status");
-  readRules().then(
-    () => {
-      status.textContent = "";
-    },
-    () => {
-      status.textContent = "Не удалось загрузить правила.";
-    },
-  );
+  readRules().then((ok) => {
+    status.textContent = ok ? "" : "Не удалось загрузить правила.";
+  });
+  setInterval(() => {
+    void readRules();
+  }, 10000);
   const form = byId("rule-form");
   if (form)
     form.addEventListener("submit", async (event) => {
@@ -321,6 +324,10 @@
         byId("zc-ipset-mode").value = data.settings.ipset_mode || "loaded";
         byId("zc-youtube-ws").checked = !!data.settings.youtube_ws_enabled;
         byId("zc-google-narrow").checked = !!data.settings.google_narrow_mode;
+        if (byId("zc-hostlist-auto")) {
+          byId("zc-hostlist-auto").checked =
+            data.settings.hostlist_auto_enabled !== false;
+        }
         byId("zc-game-mode").value = data.settings.game_filter_mode || "all";
         byId("zc-game-tcp").value =
           data.settings.game_tcp_ports || "1024-65535";
@@ -364,6 +371,9 @@
             ipset_mode: byId("zc-ipset-mode").value,
             youtube_ws_enabled: byId("zc-youtube-ws").checked,
             google_narrow_mode: byId("zc-google-narrow").checked,
+            hostlist_auto_enabled: byId("zc-hostlist-auto")
+              ? byId("zc-hostlist-auto").checked
+              : true,
             game_filter_mode: byId("zc-game-mode").value,
             game_tcp_ports: byId("zc-game-tcp").value.trim(),
             game_udp_ports: byId("zc-game-udp").value.trim(),

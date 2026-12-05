@@ -80,6 +80,7 @@ pub struct ZapretSettings {
     pub ipset_mode: IpsetMode,
     pub youtube_ws_enabled: bool,
     pub google_narrow_mode: bool,
+    pub hostlist_auto_enabled: bool,
 }
 
 impl Default for ZapretSettings {
@@ -92,6 +93,7 @@ impl Default for ZapretSettings {
             ipset_mode: IpsetMode::Loaded,
             youtube_ws_enabled: false,
             google_narrow_mode: false,
+            hostlist_auto_enabled: true,
         }
     }
 }
@@ -214,6 +216,13 @@ pub fn prepare_runtime_lists(
     lists_dir: &Path,
     settings: &ZapretSettings,
 ) -> (PathBuf, PathBuf) {
+    // `winws.exe` (`--hostlist-auto`) and `SmartRouter` both append discovered hosts to this file.
+    // Create it up-front so the filter always has a valid (possibly empty) hostlist to watch.
+    let user_list = lists_dir.join("list-general-user.txt");
+    if !user_list.exists() {
+        let _ = std::fs::write(&user_list, "# Auto-discovered blocked domains\n");
+    }
+
     let ipset_path = match settings.ipset_mode {
         IpsetMode::Loaded => lists_dir.join("ipset-all.txt"),
         IpsetMode::None => {
@@ -325,8 +334,65 @@ pub fn build_strategy_args_with_settings(
     if settings.youtube_ws_enabled {
         collapsed = inject_youtube_ws_flags(&collapsed);
     }
+    if settings.hostlist_auto_enabled {
+        collapsed = inject_hostlist_auto_flags(&collapsed, lists_dir);
+    }
 
     Some(collapsed)
+}
+
+/// Enables `winws.exe` auto hostlist detection (`--hostlist-auto`) for traffic from the gateway PC.
+///
+/// A dedicated observer profile is appended at the END of the chain. Two reasons:
+///  * an `--hostlist-auto` profile always wins as soon as its L3/L4/L7 filter matches, so upgrading
+///    one of the preset's own TCP profiles in place would shadow the `--ipset=` strategies that
+///    follow it (Discord, games, IP-only blocks) and silently disable their desync;
+///  * as the last profile it only sees traffic that no other strategy matched — exactly the
+///    "unknown host that may be blocked" case — so existing behaviour is untouched.
+///
+/// The profile watches `lists/list-general-user.txt` (`--hostlist` + `--hostlist-auto` on the same
+/// file, like upstream `<HOSTLIST>` mode) and desynchronises hosts as soon as they are learned with
+/// the same proven `fake,multidisorder` trick the presets use. Fake payloads are inherited from the
+/// previous profile by `winws.exe` itself, so they stay valid `bin\*.bin` files of this package and
+/// no extra file filter is needed here. `list-exclude*.txt` / `ipset-exclude*.txt` are honoured,
+/// and UDP traffic is not touched.
+pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
+    if args.contains("--hostlist-auto=") {
+        return args.to_string();
+    }
+
+    let lists_str = format!("{}\\", lists_dir.to_string_lossy().trim_end_matches('\\'));
+    let user_list = format!("{lists_str}list-general-user.txt");
+    let mut extra = format!("--filter-tcp=80,443 --hostlist=\"{user_list}\"");
+    extra.push_str(&format!(" --hostlist-auto=\"{user_list}\""));
+    extra.push_str(" --hostlist-auto-fail-threshold=3");
+    extra.push_str(" --hostlist-auto-fail-time=60");
+    extra.push_str(" --hostlist-auto-retrans-threshold=3");
+    for name in [
+        "list-exclude.txt",
+        "list-exclude-user.txt",
+        "ipset-exclude.txt",
+        "ipset-exclude-user.txt",
+    ] {
+        if lists_dir.join(name).is_file() {
+            let flag = if name.starts_with("ipset") {
+                "--ipset-exclude"
+            } else {
+                "--hostlist-exclude"
+            };
+            extra.push_str(&format!(" {flag}=\"{lists_str}{name}\""));
+        }
+    }
+    extra.push_str(" --dpi-desync=fake,multidisorder");
+    extra.push_str(" --dpi-desync-split-pos=1,midsld");
+    extra.push_str(" --dpi-desync-fooling=badseq");
+    extra.push_str(" --dpi-desync-repeats=6");
+
+    let trimmed = args.trim_end();
+    if trimmed.is_empty() {
+        return extra;
+    }
+    format!("{trimmed} --new {extra}")
 }
 
 /// Injects `winws.exe` v1 `YouTube WS` parameters:
@@ -475,9 +541,6 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
     settings.selected_strategy = selected_name.clone();
     settings.save(base_dir)?;
 
-    // Auto-enable TCP timestamps best-effort before starting `winws.exe` (helps `ts` fooling presets).
-    let _ = enable_tcp_timestamps();
-
     let winws_exe = [
         base_dir.join("bin").join("winws.exe"),
         base_dir.join("winws.exe"),
@@ -500,6 +563,10 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
         settings,
     )
     .ok_or_else(|| format!("Не удалось разобрать параметры запуска из '{}'.", selected_name))?;
+
+    if parsed_args.contains("--dpi-desync-fooling=ts") {
+        let _ = enable_tcp_timestamps();
+    }
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 
@@ -1199,6 +1266,7 @@ mod tests {
             ipset_mode: IpsetMode::Loaded,
             youtube_ws_enabled: false,
             google_narrow_mode: false,
+            hostlist_auto_enabled: true,
         };
         assert_eq!(
             s.effective_game_ports(),
@@ -1236,7 +1304,7 @@ mod tests {
         let bat = presets_dir.join("general (ALT14).bat");
         std::fs::write(
             &bat,
-            "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^\r\n--filter-tcp=443 --hostlist=\"%LISTS%list-google.txt\" --dpi-desync=fake,multidisorder --new ^\r\n--filter-udp=%GameFilterUDP% --ipset=\"%LISTS%ipset-all.txt\" --dpi-desync=fake\r\n",
+            "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443,%GameFilterTCP% --wf-udp=443,%GameFilterUDP% ^\r\n--filter-udp=443 --hostlist=\"%LISTS%list-general.txt\" --hostlist=\"%LISTS%list-general-user.txt\" --dpi-desync=fake --new ^\r\n--filter-tcp=443 --hostlist=\"%LISTS%list-google.txt\" --dpi-desync=fake,multidisorder --new ^\r\n--filter-tcp=80,443 --hostlist=\"%LISTS%list-general.txt\" --hostlist=\"%LISTS%list-general-user.txt\" --hostlist-exclude=\"%LISTS%list-exclude.txt\" --dpi-desync=fake,multidisorder --new ^\r\n--filter-udp=%GameFilterUDP% --ipset=\"%LISTS%ipset-all.txt\" --dpi-desync=fake\r\n",
         )
         .unwrap();
 
@@ -1248,16 +1316,45 @@ mod tests {
             ipset_mode: IpsetMode::Any,
             youtube_ws_enabled: true,
             google_narrow_mode: true,
+            hostlist_auto_enabled: true,
         };
 
         let args =
             build_strategy_args_with_settings(&tmp, &bat, &bin_dir, &lists_dir, &settings).unwrap();
-        assert!(args.contains("--ipcache-hostname=1 --filter-tcp=443"));
+        assert!(args.contains("--ipcache-hostname=1 --filter-udp=443"));
         assert!(args.contains("--wssize=1:6"));
         assert!(args.contains("--wf-tcp=80,443,1024-1934,1936-65535"));
         assert!(args.contains("--wf-udp=443,12"));
         assert!(args.contains(RUNTIME_IPSET_FILENAME));
         assert!(args.contains(RUNTIME_GOOGLE_NARROW_FILENAME));
+        assert!(args.contains("--hostlist-auto="));
+        assert!(args.contains("--hostlist-auto-fail-threshold=3"));
+        // The detector is appended as the LAST profile: preset profile order stays untouched, so
+        // the `--ipset=` strategies are not shadowed by an auto profile earlier in the chain.
+        let segs: Vec<&str> = args.split(" --new ").collect();
+        assert_eq!(segs.len(), 5);
+        let last = segs.last().unwrap();
+        assert!(last.contains("--filter-tcp=80,443") && last.contains("--hostlist-auto="));
+        for seg in &segs[..segs.len() - 1] {
+            assert!(
+                !seg.contains("--hostlist-auto="),
+                "auto detector must not shadow earlier profiles: {seg}"
+            );
+        }
+        // Exclusion lists that exist on disk are attached to the detector profile.
+        std::fs::write(lists_dir.join("list-exclude.txt"), "ok.com\n").unwrap();
+        let with_exclude =
+            build_strategy_args_with_settings(&tmp, &bat, &bin_dir, &lists_dir, &settings).unwrap();
+        let exclude_last = with_exclude.split(" --new ").last().unwrap();
+        assert!(exclude_last.contains("--hostlist-auto="));
+        assert!(exclude_last.contains("--hostlist-exclude="));
+
+        // Disabling `hostlist_auto_enabled` preserves regular `--hostlist=` on TCP too
+        let mut no_auto = settings.clone();
+        no_auto.hostlist_auto_enabled = false;
+        let args_no_auto =
+            build_strategy_args_with_settings(&tmp, &bat, &bin_dir, &lists_dir, &no_auto).unwrap();
+        assert!(!args_no_auto.contains("--hostlist-auto="));
 
         // Ensure original `lists/list-google.txt` is completely untouched for `/proxy.pac`!
         assert_eq!(
@@ -1274,6 +1371,84 @@ mod tests {
 
         let ipset_any = std::fs::read_to_string(tmp.join(RUNTIME_IPSET_FILENAME)).unwrap();
         assert_eq!(ipset_any.trim(), "0.0.0.0/0");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hostlist_auto_defaults_to_enabled_for_partial_settings_json() {
+        // `zapret_settings.json` written by older builds has no `hostlist_auto_enabled` key.
+        let raw = r#"{"selected_strategy":"general (ALT14)","game_filter_mode":"all","game_tcp_ports":"1024-65535","game_udp_ports":"1024-65535","ipset_mode":"loaded","youtube_ws_enabled":false,"google_narrow_mode":false}"#;
+        let parsed: ZapretSettings = serde_json::from_str(raw).unwrap();
+        assert!(parsed.hostlist_auto_enabled);
+        assert!(ZapretSettings::default().hostlist_auto_enabled);
+        // An explicit opt-out must survive the round-trip.
+        let off: ZapretSettings =
+            serde_json::from_str(r#"{"hostlist_auto_enabled":false}"#).unwrap();
+        assert!(!off.hostlist_auto_enabled);
+    }
+
+    #[test]
+    fn test_inject_hostlist_auto_flags_appends_last_observer_profile() {
+        let dir = std::env::temp_dir().join(format!("ztb_auto_inject_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lists_dir = dir.join("lists");
+        std::fs::create_dir_all(&lists_dir).unwrap();
+        std::fs::write(lists_dir.join("list-exclude.txt"), "github.com\n").unwrap();
+
+        let args = "--wf-tcp=80,443 --wf-udp=443 \
+            --filter-udp=443 --hostlist=\"L\\list-general.txt\" --dpi-desync=fake --new \
+            --filter-tcp=80,443 --ipset=\"L\\ipset-all.txt\" --dpi-desync=syndata,multidisorder";
+        let injected = inject_hostlist_auto_flags(args, &lists_dir);
+        let segs: Vec<&str> = injected.split(" --new ").collect();
+        assert_eq!(segs.len(), 3);
+        assert_eq!(injected.matches("--hostlist-auto=").count(), 1);
+        assert!(injected.starts_with(args), "existing strategies must stay intact");
+        let last = *segs.last().unwrap();
+        assert!(last.contains("--filter-tcp=80,443"));
+        assert!(last.contains("list-general-user.txt"));
+        assert!(last.contains("--hostlist-auto-fail-threshold=3"));
+        assert!(last.contains("--hostlist-auto-fail-time=60"));
+        assert!(last.contains("--hostlist-auto-retrans-threshold=3"));
+        assert!(last.contains("--hostlist-exclude="), "exclusions must be honoured");
+        assert!(last.contains("list-exclude.txt"));
+        // Same file as `--hostlist` so learned hosts are desynchronised on the next attempt.
+        assert!(last.contains("--hostlist=\"") && last.contains("--hostlist-auto=\""));
+        assert!(last.contains("--dpi-desync=fake,multidisorder"));
+        assert!(last.contains("--dpi-desync-split-pos=1,midsld"));
+        assert!(last.contains("--dpi-desync-fooling=badseq"));
+        assert!(last.contains("--dpi-desync-repeats=6"));
+        assert!(!segs[0].contains("--hostlist-auto="), "UDP profile stays unchanged");
+
+        // Idempotent: already-configured arguments are not extended twice.
+        assert_eq!(inject_hostlist_auto_flags(&injected, &lists_dir), injected);
+
+        // Without exclusion files the profile is still valid.
+        let bare = inject_hostlist_auto_flags(args, &dir);
+        assert!(!bare.contains("--hostlist-exclude="));
+        assert!(bare.contains("--hostlist-auto="));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_prepare_runtime_lists_creates_shared_user_hostlist() {
+        let tmp = std::env::temp_dir().join(format!("ztb_user_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let lists_dir = tmp.join("lists");
+        std::fs::create_dir_all(&lists_dir).unwrap();
+
+        let settings = ZapretSettings::default();
+        prepare_runtime_lists(&tmp, &lists_dir, &settings);
+        assert!(lists_dir.join("list-general-user.txt").is_file());
+
+        // Existing user rules must never be truncated by the runtime preparation step.
+        std::fs::write(lists_dir.join("list-general-user.txt"), "keep-me.org\n").unwrap();
+        prepare_runtime_lists(&tmp, &lists_dir, &settings);
+        assert_eq!(
+            std::fs::read_to_string(lists_dir.join("list-general-user.txt")).unwrap(),
+            "keep-me.org\n"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
