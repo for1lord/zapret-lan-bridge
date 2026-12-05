@@ -712,7 +712,10 @@ struct ZapretConfigResponse {
     /// Opt-in: the gateway PC itself uses `http://127.0.0.1:<port>/proxy.pac`.
     pc_proxy_enabled: bool,
     pc_proxy_active: bool,
+    /// Loopback PAC used by the PC itself (`http://127.0.0.1:<port>/proxy.pac`).
     pc_proxy_pac_url: String,
+    /// Same PAC on the LAN address, for phones and TVs that need an explicit IP.
+    pc_proxy_lan_url: String,
 }
 
 #[derive(Deserialize)]
@@ -776,6 +779,7 @@ async fn zapret_config_get_handler(
 
     let base_dir = state.config.base_dir.clone();
     let proxy_port = state.config.proxy_port;
+    let lan_ip = state.config.default_ip.clone();
     let resp = tokio::task::spawn_blocking(move || {
         let (service_active, active_strategy) =
             crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
@@ -797,6 +801,10 @@ async fn zapret_config_get_handler(
             pc_proxy_enabled: crate::system_proxy::is_enabled(&base_dir),
             pc_proxy_active: crate::system_proxy::is_active(proxy_port),
             pc_proxy_pac_url: crate::system_proxy::pac_url(proxy_port),
+            pc_proxy_lan_url: {
+                let host = crate::pac::usable_proxy_host(&lan_ip, "127.0.0.1");
+                format!("http://{host}:{proxy_port}/proxy.pac")
+            },
         }
     })
     .await;
@@ -1890,6 +1898,11 @@ mod tests {
             format!("http://127.0.0.1:{}/proxy.pac", 8080)
         );
         assert!(json["pc_proxy_active"].is_boolean());
+        // The LAN URL is what phones/TVs must use; the PC itself stays on loopback.
+        assert_eq!(
+            json["pc_proxy_lan_url"],
+            "http://192.168.1.2:8080/proxy.pac"
+        );
 
         // Explicit opt-out is persisted and reflected on reload.
         let post_off = Request::builder()

@@ -331,6 +331,9 @@
         if (byId("zc-pc-proxy")) {
           byId("zc-pc-proxy").checked = !!data.pc_proxy_enabled;
         }
+        if (byId("zc-pc-proxy-url") && data.pc_proxy_pac_url) {
+          byId("zc-pc-proxy-url").textContent = data.pc_proxy_pac_url;
+        }
         const pcHint = byId("zc-pc-proxy-hint");
         if (pcHint) {
           pcHint.textContent = data.pc_proxy_active
@@ -340,6 +343,18 @@
                 data.pc_proxy_pac_url +
                 "). Сохраните настройки ещё раз."
               : "Windows использует прямое подключение: трафик ПК идёт только через winws.exe.";
+        }
+        // 127.0.0.1 looks wrong next to a LAN IP, so spell out that it is the PC's own loopback
+        // and that the same PAC is reachable on the LAN address as well.
+        const pcLan = byId("zc-pc-proxy-lan");
+        if (pcLan) {
+          const lan = data.pc_proxy_lan_url;
+          pcLan.textContent = lan
+            ? "127.0.0.1 — это сам ПК (loopback): адрес работает при любом локальном IP " +
+              "и не сломается, если сеть сменится. Для телефона и телевизора используйте " +
+              lan +
+              "."
+            : "";
         }
         byId("zc-game-mode").value = data.settings.game_filter_mode || "all";
         byId("zc-game-tcp").value =
