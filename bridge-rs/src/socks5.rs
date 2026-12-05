@@ -453,6 +453,8 @@ pub async fn handle_socks5_stream(
     // 6. Bidirectional Zero-Copy Relay
     let target_label = format!("{host}:{port}");
     let split_tls = crate::proxy::should_split_tls(should_route) && (port == 443 || port == 8443);
+    let auto_fail =
+        crate::proxy::track_upstream_health(should_route, reason).then(|| Arc::clone(&router));
     crate::proxy::relay_bidirectional_with_split(
         stream,
         remote_stream,
@@ -465,6 +467,7 @@ pub async fn handle_socks5_stream(
         &target_label,
         &[],
         split_tls,
+        auto_fail,
         metrics,
     )
     .await

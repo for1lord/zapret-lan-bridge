@@ -1,12 +1,13 @@
 use memmap2::Mmap;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const MAGIC: u32 = 0x5A505254; // "ZPRT"
 pub const FORMAT_VERSION: u16 = 2;
@@ -465,6 +466,9 @@ pub struct SmartRouter {
     pub base_dir: PathBuf,
     pub lists_dir: PathBuf,
     user_rules_edit: parking_lot::Mutex<()>,
+    user_list_sig: parking_lot::Mutex<(SystemTime, u64)>,
+    last_disk_sync_sec: AtomicU64,
+    fail_counters: parking_lot::Mutex<HashMap<String, (u32, Instant)>>,
     mmap: Option<Mmap>,
     bucket_table: [BucketEntry; BUCKET_TABLE_ENTRIES],
     header: Option<BinaryHeaderV2>,
@@ -479,7 +483,8 @@ pub struct SmartRouter {
     database_v4: Vec<Ipv4Interval>,
 }
 
-static RELOAD_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROUTER_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static RELOAD_ARMED: AtomicBool = AtomicBool::new(false);
 static RELOAD_NOTIFY: std::sync::LazyLock<std::sync::mpsc::Sender<()>> =
     std::sync::LazyLock::new(|| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -632,6 +637,18 @@ pub const DIRECT_SUFFIXES: &[&str] = &[
     "github.io",
     "githubassets.com",
     "githubusercontent.com",
+    // Modding / Java / CDN hosts that must never be auto-detected as blocked:
+    // these serve large files from many domains and a single stall would look like a DPI block.
+    "modrinth.com",
+    "curseforge.com",
+    "forgecdn.net",
+    "prismlauncher.org",
+    "adoptium.net",
+    "azul.com",
+    "fabricmc.net",
+    "neoforged.net",
+    "minecraftforge.net",
+    "quiltmc.org",
 ];
 
 /// A label with no dot matches only the full host, so a database entry `ua` does not capture every `.ua` name.
@@ -746,7 +763,19 @@ fn replace_user_list(path: &Path, content: &str) -> std::io::Result<()> {
     result
 }
 
+fn file_mod_sig(path: &Path) -> (SystemTime, u64) {
+    match fs::metadata(path) {
+        Ok(meta) => (
+            meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            meta.len(),
+        ),
+        Err(_) => (SystemTime::UNIX_EPOCH, 0),
+    }
+}
+
 const BIG_LIST_BYTES: u64 = 256 * 1024;
+const AUTO_FAIL_THRESHOLD: u32 = 3;
+const AUTO_FAIL_WINDOW: Duration = Duration::from_secs(60);
 
 impl SmartRouter {
     pub fn new<P: AsRef<Path>>(base_dir: P) -> Self {
@@ -757,6 +786,9 @@ impl SmartRouter {
             base_dir,
             lists_dir,
             user_rules_edit: parking_lot::Mutex::new(()),
+            user_list_sig: parking_lot::Mutex::new((SystemTime::UNIX_EPOCH, 0)),
+            last_disk_sync_sec: AtomicU64::new(0),
+            fail_counters: parking_lot::Mutex::new(HashMap::new()),
             mmap: None,
             bucket_table: [BucketEntry::default(); BUCKET_TABLE_ENTRIES],
             header: None,
@@ -781,15 +813,17 @@ impl SmartRouter {
         let mut new_target = HashSet::new();
         let mut new_user = HashSet::new();
         let mut new_exclude = HashSet::new();
+        let user_path = self.lists_dir.join("list-general-user.txt");
 
         Self::load_list_file_bounded(self.lists_dir.join("list-general.txt"), &mut new_target);
         Self::load_list_file(self.lists_dir.join("list-google.txt"), &mut new_target);
-        Self::load_list_file(self.lists_dir.join("list-general-user.txt"), &mut new_user);
+        Self::load_list_file(&user_path, &mut new_user);
         Self::load_list_file(self.lists_dir.join("list-exclude.txt"), &mut new_exclude);
         Self::load_list_file(
             self.lists_dir.join("list-exclude-user.txt"),
             &mut new_exclude,
         );
+        *self.user_list_sig.lock() = file_mod_sig(&user_path);
 
         let mut target_v4 = Vec::new();
         let mut target_v6 = Vec::new();
@@ -1519,6 +1553,9 @@ impl SmartRouter {
             return (false, "exclude_direct");
         }
 
+        // Periodically refresh `list-general-user.txt` if `winws.exe` (`--hostlist-auto`) appended to it.
+        self.maybe_sync_user_list_from_disk();
+
         // Check target lists (list-general.txt, list-google.txt, user lists, auto-added)
         {
             let target = self.target_domains.read();
@@ -1644,6 +1681,106 @@ impl SmartRouter {
         false
     }
 
+    /// Refreshes `user_domains` from `lists/list-general-user.txt` if `winws.exe` (`--hostlist-auto`)
+    /// or an external editor modified the file on disk since the last check.
+    pub fn sync_user_list_from_disk(&self) -> bool {
+        let user_path = self.lists_dir.join("list-general-user.txt");
+        let sig = file_mod_sig(&user_path);
+        {
+            let prev = self.user_list_sig.lock();
+            if *prev == sig {
+                return false;
+            }
+        }
+        let mut new_user = HashSet::new();
+        Self::load_list_file(&user_path, &mut new_user);
+        *self.user_domains.write() = new_user;
+        *self.user_list_sig.lock() = sig;
+        true
+    }
+
+    #[inline]
+    fn maybe_sync_user_list_from_disk(&self) {
+        let now_sec = ROUTER_CLOCK
+            .get_or_init(Instant::now)
+            .elapsed()
+            .as_secs()
+            .max(1);
+        let prev = self.last_disk_sync_sec.load(Ordering::Relaxed);
+        if prev != 0 && now_sec.saturating_sub(prev) < 2 {
+            return;
+        }
+        if self
+            .last_disk_sync_sec
+            .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _ = self.sync_user_list_from_disk();
+        }
+    }
+
+    /// Clears any accumulated failure count for `host` once an upstream connection replies cleanly.
+    pub fn observe_upstream_success(&self, host: &str) {
+        let Some(domain) = clean_domain_name(host) else {
+            return;
+        };
+        let mut map = self.fail_counters.lock();
+        if !map.is_empty() {
+            map.remove(&domain);
+        }
+    }
+
+    /// Records a handshake-level upstream failure (`default_direct` host that timed out or was reset
+    /// before sending server data). After `AUTO_FAIL_THRESHOLD` (3) failures within `AUTO_FAIL_WINDOW`
+    /// (60s), automatically adds the domain to `lists/list-general-user.txt`.
+    /// Excluded domains (`exclude_direct`, `DIRECT_SUFFIXES`, domestic `.ru`/`.su`/`.by`/`.kz`/`.рф`)
+    /// are never auto-added.
+    pub fn observe_upstream_failure(&self, host: &str) -> bool {
+        let Some(domain) = clean_domain_name(host) else {
+            return false;
+        };
+        if !domain.contains('.')
+            || domain.ends_with(".ru")
+            || domain.ends_with(".su")
+            || domain.ends_with(".by")
+            || domain.ends_with(".kz")
+            || domain.ends_with(".xn--p1ai")
+            || host_matches_any(&domain, DIRECT_SUFFIXES)
+        {
+            return false;
+        }
+        let (should_route, reason) = self.should_route(&domain);
+        if should_route || reason != "default_direct" {
+            return false;
+        }
+
+        let now = Instant::now();
+        let reached = {
+            let mut map = self.fail_counters.lock();
+            if map.len() > 512 {
+                map.retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= AUTO_FAIL_WINDOW);
+            }
+            let entry = map.entry(domain.clone()).or_insert((0, now));
+            if now.saturating_duration_since(entry.1) > AUTO_FAIL_WINDOW {
+                *entry = (1, now);
+            } else {
+                entry.0 += 1;
+            }
+            if entry.0 >= AUTO_FAIL_THRESHOLD {
+                map.remove(&domain);
+                true
+            } else {
+                false
+            }
+        };
+
+        if reached {
+            self.auto_add_domain(&domain);
+            return true;
+        }
+        false
+    }
+
     /// Dynamically tracks new target domains in-memory and persists them in the user list.
     pub fn auto_add_domain(&self, domain: &str) {
         let Some(domain) = clean_domain_name(domain) else {
@@ -1671,10 +1808,10 @@ impl SmartRouter {
         }
         let next = set_user_list_line(&old, &domain, true);
         if replace_user_list(&user_path, &next).is_ok() {
+            *self.user_list_sig.lock() = file_mod_sig(&user_path);
             self.auto_added_domains.write().insert(domain);
-            if RELOAD_ARMED.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = RELOAD_NOTIFY.send(());
-            }
+            // No service restart: `winws.exe` hot-reloads `list-general-user.txt` itself via
+            // `file_mod_signature`, so restarting the DPI service would only drop live connections.
         }
     }
 
@@ -1729,6 +1866,7 @@ impl SmartRouter {
         Self::load_list_file(self.lists_dir.join("list-exclude.txt"), &mut exclusions);
         Self::load_list_file(&exclude_path, &mut exclusions);
         *self.exclude_domains.write() = exclusions;
+        *self.user_list_sig.lock() = file_mod_sig(&target_path);
         self.auto_added_domains.write().remove(&domain);
         if exclude {
             self.user_domains.write().remove(&domain);
@@ -2000,5 +2138,66 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sync_user_list_from_disk_and_upstream_failure_auto_add() {
+        let dir =
+            std::env::temp_dir().join(format!("ztb_auto_host_{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(dir.join("lists")).unwrap();
+        fs::write(dir.join("lists/list-exclude.txt"), "modrinth.com\ngithub.com\n").unwrap();
+        fs::write(dir.join("lists/list-general-user.txt"), "").unwrap();
+
+        let router = SmartRouter::new(&dir);
+        assert_eq!(
+            router.should_route("pc-auto-detected.org"),
+            (false, "default_direct")
+        );
+
+        // Simulate `winws.exe` (`--hostlist-auto`) appending a domain directly to `list-general-user.txt`.
+        fs::write(
+            dir.join("lists/list-general-user.txt"),
+            "pc-auto-detected.org\n",
+        )
+        .unwrap();
+        assert!(router.sync_user_list_from_disk());
+        assert_eq!(
+            router.should_route("sub.pc-auto-detected.org"),
+            (true, "target_routed")
+        );
+
+        // Excluded & domestic domains must NEVER be auto-added on upstream failures.
+        for safe_host in ["cdn.modrinth.com", "github.com", "gosuslugi.ru", "yandex.ru"] {
+            for _ in 0..5 {
+                assert!(!router.observe_upstream_failure(safe_host));
+            }
+            assert_eq!(router.should_route(safe_host), (false, "exclude_direct"));
+        }
+
+        // Transient failure followed by success resets the counter.
+        assert!(!router.observe_upstream_failure("flaky-site.org"));
+        assert!(!router.observe_upstream_failure("flaky-site.org"));
+        router.observe_upstream_success("flaky-site.org");
+        assert!(!router.observe_upstream_failure("flaky-site.org"));
+        assert_eq!(
+            router.should_route("flaky-site.org"),
+            (false, "default_direct")
+        );
+
+        // 3 consecutive handshake failures within 60s auto-add the domain to `list-general-user.txt`.
+        assert!(!router.observe_upstream_failure("unreachable-media.org"));
+        assert!(!router.observe_upstream_failure("unreachable-media.org"));
+        assert!(router.observe_upstream_failure("unreachable-media.org"));
+        assert_eq!(
+            router.should_route("unreachable-media.org"),
+            (true, "target_routed")
+        );
+        let persisted = fs::read_to_string(dir.join("lists/list-general-user.txt")).unwrap();
+        assert!(persisted.contains("pc-auto-detected.org"));
+        assert!(persisted.contains("unreachable-media.org"));
+        assert!(!persisted.contains("modrinth.com"));
+
+        drop(router);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

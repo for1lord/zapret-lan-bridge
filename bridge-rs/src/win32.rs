@@ -428,6 +428,66 @@ extern "system" {
     fn RegCloseKey(hKey: isize) -> i32;
 }
 
+/// Reads a `REG_SZ` / `REG_EXPAND_SZ` string value from the Windows registry.
+pub fn reg_get_sz(root: isize, subkey: &str, value_name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        const KEY_QUERY_VALUE: u32 = 0x0001;
+        const REG_SZ: u32 = 1;
+        const REG_EXPAND_SZ: u32 = 2;
+        let sub_w = to_wide(subkey);
+        let val_w = to_wide(value_name);
+        let mut hkey: isize = 0;
+        if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) } != 0
+            || hkey == 0
+        {
+            return None;
+        }
+        let mut cb_data: u32 = 0;
+        let mut reg_type: u32 = 0;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut cb_data,
+            )
+        };
+        if rc != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || cb_data < 2 {
+            unsafe { RegCloseKey(hkey) };
+            return None;
+        }
+        let u16_cap = ((cb_data as usize) + 1) / 2 + 1;
+        let mut buf = vec![0u16; u16_cap];
+        let mut cb_read = (buf.len() * 2) as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_w.as_ptr(),
+                std::ptr::null(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb_read,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc2 != 0 {
+            return None;
+        }
+        let u16_len = (cb_read as usize) / 2;
+        let slice = &buf[..u16_len.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Some(String::from_utf16_lossy(&slice[..end]))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, subkey, value_name);
+        None
+    }
+}
+
 /// Checks if a registry value exists under `root\subkey`.
 pub fn reg_value_exists(root: isize, subkey: &str, value_name: &str) -> bool {
     #[cfg(windows)]
@@ -878,6 +938,37 @@ mod tests {
                 r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
                 "DefinitelyNonExistentValueXYZ123"
             ));
+        }
+    }
+
+    #[test]
+    fn test_reg_get_sz_reads_string_value() {
+        #[cfg(windows)]
+        {
+            let name = reg_get_sz(
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                "ProductName",
+            )
+            .expect("ProductName must be readable");
+            assert!(!name.trim().is_empty());
+            assert!(!name.contains('\u{0}'));
+            assert_eq!(
+                reg_get_sz(
+                    HKEY_LOCAL_MACHINE,
+                    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "DefinitelyNonExistentValueXYZ123",
+                ),
+                None
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                reg_get_sz(0, r"SOFTWARE\Any", "Any"),
+                None,
+                "registry reads are Windows-only"
+            );
         }
     }
 }

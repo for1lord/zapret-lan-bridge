@@ -705,7 +705,7 @@ fn collapse_ws_preserve_quotes(input: &str) -> String {
 /// Main Interactive Console Manager for Zapret & TV Bridge.
 pub fn run_interactive_menu(base_dir: &PathBuf) {
     // Automatically ensure Zapret service is running if registered
-    ensure_zapret_service_running();
+    sync_zapret_service_for_base_dir(base_dir);
     crate::updater::trigger_background_update_check();
 
     loop {
@@ -902,6 +902,44 @@ pub fn ensure_zapret_service_running() -> bool {
     std::thread::sleep(std::time::Duration::from_millis(500));
     let (running_after, _) = get_zapret_service_status();
     running_after
+}
+
+/// Ensures the installed `zapret` Windows service belong to this `base_dir` and matches
+/// `ZapretSettings` (e.g. migrating an already-installed service to `--hostlist-auto` on startup).
+pub fn sync_zapret_service_for_base_dir(base_dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        if is_admin() {
+            let mut settings = crate::zapret_ctl::ZapretSettings::load(base_dir);
+            if let Some(image_path) = win32::reg_get_sz(
+                win32::HKEY_LOCAL_MACHINE,
+                r"System\CurrentControlSet\Services\zapret",
+                "ImagePath",
+            ) {
+                let winws_candidates = [
+                    base_dir.join("bin").join("winws.exe"),
+                    base_dir.join("winws.exe"),
+                ];
+                let image_low = image_path.to_lowercase();
+                let owned_by_base = winws_candidates.iter().any(|cand| {
+                    cand.exists()
+                        && image_low.contains(&cand.to_string_lossy().to_lowercase())
+                });
+                let has_auto = image_low.contains("--hostlist-auto=");
+                // Upgrade an existing service to `--hostlist-auto`, and also roll it back when the
+                // user disabled automatic discovery, so the saved setting always matches the SCM.
+                let needs_auto_sync = settings.hostlist_auto_enabled != has_auto
+                    && image_low.contains("list-general-user.txt");
+                if owned_by_base && needs_auto_sync {
+                    if crate::zapret_ctl::apply_zapret_service(base_dir, &mut settings).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    let _ = base_dir;
+    ensure_zapret_service_running()
 }
 
 /// Discovers strategies, prompts or selects one, configures Windows service zapret, and starts it.

@@ -576,6 +576,7 @@ pub async fn handle_http_connect(
     let pipelined = &header_buf[header_len..];
     let split_tls = should_split_tls(should_route)
         && (port == 443 || port == 8443 || (!pipelined.is_empty() && pipelined[0] == 0x16));
+    let auto_fail = track_upstream_health(should_route, reason).then(|| Arc::clone(&router));
 
     // Zero-copy bidirectional relay with asymmetric buffer sizes
     relay_bidirectional_with_split(
@@ -590,9 +591,17 @@ pub async fn handle_http_connect(
         target,
         pipelined,
         split_tls,
+        auto_fail,
         metrics,
     )
     .await
+}
+
+/// True when a forwarded connection is a candidate for automatic blocked-domain discovery:
+/// the LAN side sent it direct (`default_direct`) even though DPI may silently drop it.
+#[inline]
+pub(crate) fn track_upstream_health(should_route: bool, reason: &str) -> bool {
+    !should_route && reason == "default_direct"
 }
 
 /// Handles plain forward HTTP requests.
@@ -649,6 +658,7 @@ pub async fn handle_plain_http(
     };
 
     tune_socket(&remote);
+    let auto_fail = track_upstream_health(should_route, reason);
 
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
@@ -672,12 +682,42 @@ pub async fn handle_plain_http(
         if confirm_cache && copied > 0 {
             dns::remember_confirmed_ip(&host, remote_ip);
         }
+        if auto_fail {
+            // An empty reply to a full request means the gateway silently dropped it.
+            if copied > 0 {
+                router.observe_upstream_success(&host);
+            } else {
+                router.observe_upstream_failure(&host);
+            }
+        }
         client_write.shutdown().await
     };
     tokio::pin!(upload, download);
     tokio::select! {
-        result = &mut upload => { result?; download.await }
-        result = &mut download => result,
+        result = &mut upload => {
+            if let Err(e) = result {
+                if auto_fail {
+                    router.observe_upstream_failure(&host);
+                }
+                return Err(e);
+            }
+            download.await
+        }
+        result = &mut download => {
+            if let Err(ref e) = result {
+                if auto_fail
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::NotConnected
+                            | io::ErrorKind::TimedOut
+                    )
+                {
+                    router.observe_upstream_failure(&host);
+                }
+            }
+            result
+        },
     }
 }
 
@@ -764,6 +804,7 @@ pub(crate) async fn relay_bidirectional_with_split(
     target: &str,
     pipelined: &[u8],
     split_tls: bool,
+    auto_fail_router: Option<Arc<SmartRouter>>,
     metrics: Arc<ProxyMetrics>,
 ) -> io::Result<()> {
     let mut pre_sent_up = 0u64;
@@ -825,6 +866,15 @@ pub(crate) async fn relay_bidirectional_with_split(
             if confirm_cache && down > 0 {
                 dns::remember_confirmed_ip(host, remote_ip);
             }
+            if let Some(ref router) = auto_fail_router {
+                // A tunnel that carried client data upstream but received nothing back was most
+                // likely silently dropped by DPI on the gateway PC.
+                if down > 0 {
+                    router.observe_upstream_success(host);
+                } else if total_up > 0 {
+                    let _ = router.observe_upstream_failure(host);
+                }
+            }
             Ok(())
         }
         Err(e) => {
@@ -833,6 +883,16 @@ pub(crate) async fn relay_bidirectional_with_split(
             }
             if crate::logger::verbose_logging_enabled() {
                 eprintln!("[Proxy] {label} {target} relay ended: {e}");
+            }
+            if let Some(ref router) = auto_fail_router {
+                match e.kind() {
+                    io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::TimedOut => {
+                        let _ = router.observe_upstream_failure(host);
+                    }
+                    _ => {}
+                }
             }
             if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::NotConnected
             {
@@ -1225,5 +1285,78 @@ mod tests {
         reassembled.extend_from_slice(&r2[5..]);
         assert_eq!(reassembled, &hello[5..]);
         assert!(split_tls_client_hello(b"GET / HTTP/1.1\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn auto_fail_tracking_only_applies_to_default_direct_hosts() {
+        assert!(track_upstream_health(false, "default_direct"));
+        assert!(!track_upstream_health(true, "target_routed"));
+        assert!(!track_upstream_health(true, "database_routed"));
+        assert!(!track_upstream_health(false, "exclude_direct"));
+    }
+
+    #[tokio::test]
+    async fn relay_reports_silent_upstream_drop_and_auto_adds_domain() {
+        let dir =
+            std::env::temp_dir().join(format!("ztb_autofail_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("lists")).unwrap();
+        std::fs::write(dir.join("lists/list-general-user.txt"), "").unwrap();
+        let router = Arc::new(SmartRouter::new(&dir));
+        let metrics = Arc::new(ProxyMetrics::new());
+        let host = "new-media-portal.org";
+
+        // Four silent drops guarantee the 3-failure threshold is crossed even if one
+        // attempt finishes without any client bytes reaching the relay.
+        for _ in 0..4 {
+            // Upstream accepts the connection, reads the client bytes, then closes without replying.
+            let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = up.accept().await.unwrap();
+                let mut buf = [0u8; 64];
+                let _ = sock.read(&mut buf).await;
+                drop(sock);
+            });
+
+            let bridge = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let bridge_addr = bridge.local_addr().unwrap();
+            let r = Arc::clone(&router);
+            let m = Arc::clone(&metrics);
+            let relay = tokio::spawn(async move {
+                let (client_side, _) = bridge.accept().await.unwrap();
+                let remote = TcpStream::connect(up_addr).await.unwrap();
+                let _ = relay_bidirectional_with_split(
+                    client_side,
+                    remote,
+                    host,
+                    up_addr.ip(),
+                    false,
+                    UPSTREAM_BUF_SIZE,
+                    DOWNSTREAM_BUF_SIZE,
+                    "CONNECT",
+                    "new-media-portal.org:443",
+                    &[],
+                    false,
+                    Some(r),
+                    m,
+                )
+                .await;
+            });
+
+            let mut client = TcpStream::connect(bridge_addr).await.unwrap();
+            client.write_all(b"\x16\x03\x01\x00\x05hello").await.unwrap();
+            let mut resp = Vec::new();
+            let _ = client.read_to_end(&mut resp).await;
+            assert!(resp.is_empty(), "upstream never answered");
+            drop(client);
+            server.await.unwrap();
+            relay.await.unwrap();
+        }
+
+        assert_eq!(router.should_route(host), (true, "target_routed"));
+        let persisted = std::fs::read_to_string(dir.join("lists/list-general-user.txt")).unwrap();
+        assert!(persisted.contains(host));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
