@@ -475,9 +475,6 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
     settings.selected_strategy = selected_name.clone();
     settings.save(base_dir)?;
 
-    // Auto-enable TCP timestamps best-effort before starting `winws.exe` (helps `ts` fooling presets).
-    let _ = enable_tcp_timestamps();
-
     let winws_exe = [
         base_dir.join("bin").join("winws.exe"),
         base_dir.join("winws.exe"),
@@ -500,6 +497,10 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
         settings,
     )
     .ok_or_else(|| format!("Не удалось разобрать параметры запуска из '{}'.", selected_name))?;
+
+    if parsed_args.contains("--dpi-desync-fooling=ts") {
+        let _ = enable_tcp_timestamps();
+    }
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 

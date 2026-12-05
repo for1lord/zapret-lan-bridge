@@ -131,3 +131,17 @@ vtb.ru
 
 cloudcode-pa.googleapis.com
 daily-cloudcode-pa.googleapis.com
+modrinth.com
+curseforge.com
+forgecdn.net
+prismlauncher.org
+adoptium.net
+azul.com
+fabricmc.net
+neoforged.net
+minecraftforge.net
+quiltmc.org
+github.com
+github.io
+githubassets.com
+githubusercontent.com

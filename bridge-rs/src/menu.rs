@@ -1024,7 +1024,6 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
     let mut settings = crate::zapret_ctl::ZapretSettings::load(base_dir);
     settings.selected_strategy = selected_name.clone();
     let _ = settings.save(base_dir);
-    let _ = crate::zapret_ctl::enable_tcp_timestamps();
 
     let parsed_args = match crate::zapret_ctl::build_strategy_args_with_settings(
         base_dir,
@@ -1041,6 +1040,10 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
             return false;
         }
     };
+
+    if parsed_args.contains("--dpi-desync-fooling=ts") {
+        let _ = crate::zapret_ctl::enable_tcp_timestamps();
+    }
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 
