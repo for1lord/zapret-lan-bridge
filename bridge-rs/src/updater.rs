@@ -1214,16 +1214,16 @@ mod tests {
         // Nothing yet: the search must not invent a path.
         assert!(find_release_zip(&dir, None).is_none());
 
-        std::fs::write(dir.join("zapret-lan-bridge-v1.10.zip"), b"old").unwrap();
+        std::fs::write(dir.join("zapret-lan-bridge-v1.38.zip"), b"old").unwrap();
         std::fs::write(dir.join("unrelated-v9.99.zip"), b"x").unwrap();
-        let old = find_release_zip(&dir, Some("1.39.0")).expect("newer archive");
-        assert_eq!(old.file_name().unwrap(), "zapret-lan-bridge-v1.10.zip");
+        let found = find_release_zip(&dir, Some("1.37.0")).expect("newer archive");
+        assert_eq!(found.file_name().unwrap(), "zapret-lan-bridge-v1.38.zip");
 
         // A stale archive must be filtered out when a minimum version is required.
         assert!(find_release_zip(&dir, Some("1.40.0")).is_none());
 
         std::fs::write(dir.join("zapret-lan-bridge-v1.41.zip"), b"newer-build").unwrap();
-        let newest = find_release_zip(&dir, Some("1.39.0")).expect("newest archive");
+        let newest = find_release_zip(&dir, Some("1.37.0")).expect("newest archive");
         assert_eq!(newest.file_name().unwrap(), "zapret-lan-bridge-v1.41.zip");
 
         let _ = std::fs::remove_dir_all(&dir);
