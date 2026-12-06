@@ -109,10 +109,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("[!] Укажите путь к архиву: ZapretTVBridge.exe --install-zip C:\\путь\\zapret-lan-bridge-v1.40.zip");
             return command_result(false);
         };
-        return command_result(zapret_tv_bridge_rs::updater::install_from_zip(
+        return match zapret_tv_bridge_rs::updater::install_from_zip(
             &base_dir,
             std::path::Path::new(path),
-        ));
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                eprintln!("[!] {err}");
+                command_result(false)
+            }
+        };
     }
 
     // 3. Interactive Menu Mode
