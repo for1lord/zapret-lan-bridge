@@ -225,9 +225,10 @@ jobs:
             throw 'Unexpected release ZIP name'
           }
           $tag = $Matches[1]
-          $release = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,targetCommitish 2>$null
-          if ($LASTEXITCODE -ne 0) { Write-Host 'No release draft to populate'; exit 0 }
-          $draft = $release | ConvertFrom-Json
+          $release = gh release list --repo $env:GITHUB_REPOSITORY --limit 100 --json tagName,isDraft,targetCommitish,createdAt 2>$null |
+            ConvertFrom-Json | Where-Object { $_.tagName -eq $tag } | Select-Object -First 1
+          if (-not $release) { Write-Host 'No release draft to populate'; exit 0 }
+          $draft = $release
           if (!$draft.isDraft -or $draft.targetCommitish -ne $env:GITHUB_SHA) {
             Write-Host 'The release is published or targets a different commit; no assets were changed'
             exit 0
