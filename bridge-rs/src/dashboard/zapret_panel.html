@@ -143,6 +143,12 @@
         <button type="button" class="button secondary" data-zctool="enable_tcp_timestamps">Включить TCP Timestamps</button>
       </div>
       <div class="zc-card">
+        <h4>Автозапуск при входе в Windows</h4>
+        <p class="hint">Создаёт задачу Планировщика <code>Zapret_TV_Bridge</code>. Без неё после перезагрузки шлюз не поднимается сам: панель, PAC и прокси на 8080 остаются недоступны.</p>
+        <p class="hint" id="zc-autostart-state"></p>
+        <button type="button" class="button secondary" data-zctool="enable_autostart" id="zc-btn-autostart">Включить автозапуск</button>
+      </div>
+      <div class="zc-card">
         <h4>Синхронизация базы доменов</h4>
         <p class="hint">Объединяет упакованную базу маршрутизации со списками <code>lists/list-general.txt</code> и перезапускает службу Zapret.</p>
         <button type="button" class="button secondary" data-zctool="sync_rules">Синхронизировать списки</button>

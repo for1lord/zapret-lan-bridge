@@ -248,6 +248,12 @@ struct PidCleanup {
 impl Drop for PidCleanup {
     fn drop(&mut self) {
         stop_recorded_tg_pid(&self.base_dir);
+        // The PAC we may have installed points at a listener that is going away. Leaving it in
+        // place makes every browser request on the PC hang until the proxy times out, which users
+        // read as "the internet broke". Clearing it degrades to a direct connection instead.
+        if zapret_tv_bridge_rs::system_proxy::is_enabled(&self.base_dir) {
+            zapret_tv_bridge_rs::win32::clear_system_proxy();
+        }
         let _ = std::fs::remove_file(&self.ip_file);
         let _ = std::fs::remove_file(&self.pid_file);
     }

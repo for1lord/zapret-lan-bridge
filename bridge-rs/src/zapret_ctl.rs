@@ -900,6 +900,19 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         }
     }
 
+    // 8. Autostart: without it the bridge (and an enabled PC PAC) disappears after a reboot.
+    let autostart = menu::is_startup_enabled();
+    items.push(DiagnosticItem {
+        id: "autostart".into(),
+        title: "Автозапуск при входе в Windows".into(),
+        level: if autostart { "ok".into() } else { "warn".into() },
+        detail: if autostart {
+            "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически.".into()
+        } else {
+            "Автозапуск не настроен: после перезагрузки шлюз не поднимется сам, и локальная панель, PAC и прокси на 8080 будут недоступны. Нажмите «Включить автозапуск».".into()
+        },
+    });
+
     items
 }
 

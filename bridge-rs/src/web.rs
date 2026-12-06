@@ -716,6 +716,8 @@ struct ZapretConfigResponse {
     pc_proxy_pac_url: String,
     /// Same PAC on the LAN address, for phones and TVs that need an explicit IP.
     pc_proxy_lan_url: String,
+    /// `false` means the bridge does not come back after a Windows reboot.
+    autostart_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -805,6 +807,7 @@ async fn zapret_config_get_handler(
                 let host = crate::pac::usable_proxy_host(&lan_ip, "127.0.0.1");
                 format!("http://{host}:{proxy_port}/proxy.pac")
             },
+            autostart_enabled: crate::menu::is_startup_enabled(),
         }
     })
     .await;
@@ -861,6 +864,19 @@ async fn zapret_config_post_handler(
                     proxy_port,
                     enabled,
                 )?);
+                // A PAC that outlives the bridge makes the PC look offline after a reboot, so
+                // turning the PC proxy on also guarantees the bridge comes back automatically.
+                if enabled
+                    && cfg!(windows)
+                    && crate::menu::is_admin()
+                    && !crate::menu::is_startup_enabled()
+                    && crate::menu::cmd_startup(true, &base_dir)
+                {
+                    pc_proxy_msg = Some(format!(
+                        "{} Автозапуск включён: после перезагрузки шлюз и PAC поднимутся сами.",
+                        pc_proxy_msg.unwrap_or_default()
+                    ));
+                }
             }
         }
         let mut message = if apply_service {
@@ -1049,6 +1065,16 @@ async fn zapret_tools_post_handler(
                     Ok("Служба Zapret остановлена.".to_string())
                 } else {
                     Err("Не удалось остановить службу Zapret.".to_string())
+                }
+            }
+            "enable_autostart" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                if crate::menu::cmd_startup(true, &base_dir) {
+                    Ok("Автозапуск включён: шлюз будет стартовать вместе с Windows.".to_string())
+                } else {
+                    Err("Не удалось создать задачу автозапуска в Планировщике Windows.".to_string())
                 }
             }
             "sync_rules" => {

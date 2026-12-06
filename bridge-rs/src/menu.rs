@@ -871,7 +871,6 @@ pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
         return false;
     }
 
-    let startup_was_enabled = is_startup_enabled();
     let success = cmd_install_strategy(base_dir, chosen_strategy);
     if !success {
         return false;
@@ -884,7 +883,13 @@ pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
         );
         return false;
     }
-    if startup_was_enabled && !cmd_startup(true, base_dir) {
+    // Install implies autostart: a gateway that does not come back after a reboot looks broken,
+    // and an enabled PC PAC would then point at a dead proxy.
+    if !cmd_startup(true, base_dir) {
+        eprintln!(
+            "[!] Служба и шлюз запущены, но задачу автозапуска создать не удалось.\
+             Повторите: ZapretTVBridge.exe --startup-enable"
+        );
         return false;
     }
     println!("[+] Служба Zapret и шлюз запущены, входящие правила для частной сети добавлены.");
@@ -1506,7 +1511,7 @@ pub fn cmd_status(base_dir: &Path) {
         if startup_enabled {
             "[Включена]"
         } else {
-            "[Отключена]"
+            "[ОТКЛЮЧЕНА — после перезагрузки шлюз не запустится. Включите: --startup-enable]"
         }
     );
     println!("  --------------------------------------------------");

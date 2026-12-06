@@ -346,6 +346,15 @@
         }
         // 127.0.0.1 looks wrong next to a LAN IP, so spell out that it is the PC's own loopback
         // and that the same PAC is reachable on the LAN address as well.
+        const autoState = byId("zc-autostart-state");
+        if (autoState) {
+          autoState.textContent = data.autostart_enabled
+            ? "Автозапуск включён: после перезагрузки шлюз стартует сам."
+            : "Автозапуск выключен: после перезагрузки шлюз не запустится автоматически.";
+        }
+        if (byId("zc-btn-autostart")) {
+          byId("zc-btn-autostart").hidden = !!data.autostart_enabled;
+        }
         const pcLan = byId("zc-pc-proxy-lan");
         if (pcLan) {
           const lan = data.pc_proxy_lan_url;

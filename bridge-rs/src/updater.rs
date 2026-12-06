@@ -642,6 +642,19 @@ fn preserve_user_state_in_stage(base_dir: &Path, stage_root: &Path) {
         let _ = std::fs::copy(&secret, stage_root.join("tg_secret.txt"));
     }
 
+    // The PC PAC switch must survive the update: the installer copies the staged tree over the
+    // installed one, so a missing flag would silently disable the PC proxy after upgrading.
+    for fname in [
+        crate::system_proxy::FLAG_FILE,
+        crate::zapret_ctl::RUNTIME_IPSET_FILENAME,
+        crate::zapret_ctl::RUNTIME_GOOGLE_NARROW_FILENAME,
+    ] {
+        let cur = base_dir.join(fname);
+        if cur.is_file() {
+            let _ = std::fs::copy(&cur, stage_root.join(fname));
+        }
+    }
+
     let settings = base_dir.join(crate::zapret_ctl::SETTINGS_FILENAME);
     if settings.is_file() {
         let _ = std::fs::copy(
@@ -685,14 +698,13 @@ pub fn build_update_batch_script(
     let zip_s = batch_path(zip_path);
     let stage_base_s = batch_path(stage_base);
 
-    let startup_line = if had_startup {
-        format!(
-            "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
-             \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
-        )
-    } else {
-        String::new()
-    };
+    // Always re-register the task: an updated install that stops autostarting looks broken, and a
+    // PC PAC left enabled would point at a bridge that never comes back after a reboot.
+    let _ = had_startup;
+    let startup_line = format!(
+        "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
+         \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
+    );
 
     let strategy_line = if let Some(strat) = strategy.filter(|s| !s.trim().is_empty()) {
         format!(
@@ -727,26 +739,47 @@ pub fn build_update_batch_script(
          echo [*] Корректная остановка службы Zapret и шлюза...\r\n\
          set \"OLD_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%OLD_EXE%\" set \"OLD_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
-         \"%OLD_EXE%\" --startup-disable || goto :update_failed\r\n\
+         rem A failed disable must not abort the file swap: the task is re-registered after it.\r\n\
+         \"%OLD_EXE%\" --startup-disable\r\n\
          \"%OLD_EXE%\" --stop-service || goto :update_failed\r\n\
          sc stop WinDivert >nul 2>&1\r\n\
          sc stop WinDivert14 >nul 2>&1\r\n\
          \"%OLD_EXE%\" --stop || goto :update_failed\r\n\
          \"%OLD_EXE%\" --stop-update-processes || goto :update_failed\r\n\
          echo [*] Копирование файлов новой версии...\r\n\
-         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:3 /W:2 /FP /NP\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:20 /W:1 /FP /NP\r\n\
+         if errorlevel 8 call :swap_running_exe\r\n\
          if errorlevel 8 goto :update_failed\r\n\
          set \"NEW_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%NEW_EXE%\" set \"NEW_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
          {strategy_line}\
          {startup_line}\
          {start_line}\
+         timeout /t 3 >nul\r\n\
+         del /f /q \"{target_s}\\bin\\ZapretTVBridge_old.exe\" >nul 2>&1\r\n\
          del /f /q \"{zip_s}\" >nul 2>&1\r\n\
          rmdir /s /q \"{stage_base_s}\" >nul 2>&1\r\n\
          echo.\r\n\
          echo [+] Программа успешно обновлена до версии {version_label}!\r\n\
          timeout /t 3 >nul\r\n\
          del /f /q \"%~f0\" >nul 2>&1\r\n\
+         exit /b 0\r\n\
+         :swap_running_exe\r\n\
+         rem A still-mapped copy keeps bin\\ZapretTVBridge.exe locked for writing. Windows allows\
+         rem renaming a running image, so move it aside and retry. The renamed file is removed by\
+         rem the success path once the new build has started.\
+         echo [!] Файл bin\\ZapretTVBridge.exe занят, применяем отложенную замену...\r\n\
+         if exist \"{target_s}\\bin\\ZapretTVBridge.exe\" move /y \"{target_s}\\bin\\ZapretTVBridge.exe\" \"{target_s}\\bin\\ZapretTVBridge_old.exe\" >nul 2>&1\r\n\
+         timeout /t 3 /nobreak >nul\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:20 /W:1 /FP /NP\r\n\
+         if not errorlevel 8 exit /b 0\r\n\
+         rem Last resort: the renamed copy is still mapped inside the bin folder of this install.\r\n\
+         for %%F in (\"{target_s}\\bin\\ZapretTVBridge.exe\" \"{target_s}\\bin\\ZapretTVBridge_old.exe\") do (\r\n\
+           \"%SystemRoot%\\System32\\taskkill.exe\" /f /t /fi \"IMAGENAME eq %%~nxF\" >nul 2>&1\r\n\
+         )\r\n\
+         timeout /t 3 /nobreak >nul\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:20 /W:1 /FP /NP\r\n\
+         if errorlevel 8 exit /b 8\r\n\
          exit /b 0\r\n\
          :update_failed\r\n\
          echo [!] Обновление не завершено. Проверьте ошибки выше. Архив и распакованные файлы сохранены.\r\n\
@@ -941,14 +974,34 @@ mod tests {
         );
         assert!(script.contains("--stop-service || goto :update_failed"));
         assert!(script.contains("--stop || goto :update_failed"));
-        assert!(script.contains("--startup-disable || goto :update_failed"));
-        assert!(!script.contains("taskkill"));
+        // `--startup-disable` is best effort: a failure there must not abort the file swap.
+        assert!(script.contains("--startup-disable"));
+        assert!(!script.contains("--startup-disable || goto :update_failed"));
+        // The binary swap must survive a still-running copy of the old build.
+        assert!(script.contains("call :swap_running_exe"));
+        assert!(script.contains(":swap_running_exe\r\n"));
+        assert!(script.contains("move /y"));
+        // Scoped kills only: a global `taskkill /im` would hit other installations.
+        assert!(script.contains("/fi \"IMAGENAME eq"));
+        assert!(!script.contains("/f /t /im ZapretTVBridge.exe"));
         assert!(script.contains("--install-strategy \"general (ALT12)\" || goto :update_failed"));
         assert!(script.contains("--startup-enable || goto :update_failed"));
         assert!(script.contains("--start || goto :update_failed"));
         assert!(script.contains("--stop-update-processes || goto :update_failed"));
-        assert!(script.contains("/E /IS /IT /XJ /R:3 /W:2 /FP /NP"));
+        assert!(script.contains("/E /IS /IT /XJ /R:20 /W:1 /FP /NP"));
         assert!(script.contains("if errorlevel 8 goto :update_failed"));
+        // Autostart is re-registered even when the previous install had it disabled.
+        let without_startup = build_update_batch_script(
+            Path::new("C:\\stage"),
+            Path::new("C:\\target"),
+            Path::new("C:\\tmp\\release.zip"),
+            Path::new("C:\\tmp"),
+            false,
+            None,
+            false,
+            "v1.39.2",
+        );
+        assert!(without_startup.contains("--startup-enable"));
         assert!(script.contains(":update_failed\r\n"));
         assert!(
             script.find("--stop-service").unwrap()
