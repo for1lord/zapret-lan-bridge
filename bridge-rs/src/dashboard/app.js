@@ -346,6 +346,15 @@
         }
         // 127.0.0.1 looks wrong next to a LAN IP, so spell out that it is the PC's own loopback
         // and that the same PAC is reachable on the LAN address as well.
+        const zipState = byId("zc-update-zip-state");
+        if (zipState) {
+          zipState.textContent = data.update_zip_available
+            ? "Найден архив: " + data.update_zip_available
+            : "Архив новее текущей версии не найден. Скачайте его из раздела Releases.";
+        }
+        if (byId("zc-btn-install-update")) {
+          byId("zc-btn-install-update").hidden = !data.update_zip_available;
+        }
         const autoState = byId("zc-autostart-state");
         if (autoState) {
           autoState.textContent = data.autostart_enabled

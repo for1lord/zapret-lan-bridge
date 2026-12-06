@@ -143,6 +143,12 @@
         <button type="button" class="button secondary" data-zctool="enable_tcp_timestamps">Включить TCP Timestamps</button>
       </div>
       <div class="zc-card">
+        <h4>Установка скачанного обновления</h4>
+        <p class="hint">Если вы уже скачали <code>zapret-lan-bridge-v*.zip</code>, распаковывать его вручную не нужно: установщик сам остановит службу и шлюз, заменит файлы и запустит новую версию. Архив ищется в папке программы, «Загрузках», «Рабочем столе», «Документах» и во временной папке — путь указывать не требуется.</p>
+        <p class="hint" id="zc-update-zip-state"></p>
+        <button type="button" class="button secondary" data-zctool="install_update" id="zc-btn-install-update">Установить найденный архив</button>
+      </div>
+      <div class="zc-card">
         <h4>Автозапуск при входе в Windows</h4>
         <p class="hint">Создаёт задачу Планировщика <code>Zapret_TV_Bridge</code>. Без неё после перезагрузки шлюз не поднимается сам: панель, PAC и прокси на 8080 остаются недоступны.</p>
         <p class="hint" id="zc-autostart-state"></p>

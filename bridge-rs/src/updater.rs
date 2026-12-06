@@ -19,6 +19,9 @@ pub const REPO_OWNER: &str = "for1lord";
 pub const REPO_NAME: &str = "zapret-lan-bridge";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Prefix of every packaged archive; the version follows it (`zapret-lan-bridge-v1.40.zip`).
+pub const RELEASE_ZIP_PREFIX: &str = "zapret-lan-bridge-";
+
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -798,6 +801,89 @@ pub fn build_update_batch_script(
     )
 }
 
+/// Directories that are searched for a downloaded release archive.
+///
+/// Every install lives in a different folder (`Desktop`, `D:\Programs`, ...), so nothing here may
+/// be hardcoded: the search derives from the current install, the running executable and the
+/// user's shell folders.
+fn release_zip_search_dirs(base_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![base_dir.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+            if let Some(grand) = parent.parent() {
+                dirs.push(grand.to_path_buf());
+            }
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(&profile).join("Downloads"));
+        dirs.push(PathBuf::from(&profile).join("Desktop"));
+        dirs.push(PathBuf::from(&profile).join("Documents"));
+        dirs.push(PathBuf::from(&profile));
+    }
+    if let Ok(temp) = std::env::var("TEMP") {
+        dirs.push(PathBuf::from(temp));
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs.dedup();
+    dirs
+}
+
+/// Picks the newest `zapret-lan-bridge-v*.zip` among [`release_zip_search_dirs`].
+///
+/// `min_version` filters out archives that are not newer than the running build, so a stale
+/// download left on disk can never be reinstalled by accident.
+pub fn find_release_zip(base_dir: &Path, min_version: Option<&str>) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, u64, std::time::SystemTime)> = None;
+    for dir in release_zip_search_dirs(base_dir) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !name.starts_with(RELEASE_ZIP_PREFIX) || !name.ends_with(".zip") {
+                continue;
+            }
+            let version = name
+                .trim_start_matches(RELEASE_ZIP_PREFIX)
+                .trim_start_matches('v')
+                .trim_end_matches(".zip");
+            if let Some(current) = min_version {
+                if !is_newer_version(current, version) {
+                    continue;
+                }
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len();
+            let time = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let better = match best.as_ref() {
+                None => true,
+                Some((_, best_size, best_time)) => {
+                    size > *best_size || (size == *best_size && time > *best_time)
+                }
+            };
+            if better {
+                best = Some((path, size, time));
+            }
+        }
+    }
+    best.map(|(path, _, _)| path)
+}
+
 /// Installs a release ZIP that the user already downloaded (`--install-zip`).
 ///
 /// Unpacking the archive over the installed folder in Explorer fails whenever the bridge is
@@ -857,6 +943,26 @@ pub fn install_from_zip(base_dir: &Path, zip_path: &Path) -> Result<(), String> 
             .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
     }
     Ok(())
+}
+
+/// Installs a local release archive without asking the user for a path.
+///
+/// With `None` the newest matching archive newer than the running build is searched for in the
+/// install folder, the shell folders (`Downloads`, `Desktop`, `Documents`) and the temp folder.
+/// This keeps `--install-zip` usable on any machine, whatever drive or user profile it lives in.
+pub fn install_from_zip_or_find(base_dir: &Path, zip_path: Option<&Path>) -> Result<(), String> {
+    let path = match zip_path {
+        Some(path) if path.is_file() => path.to_path_buf(),
+        Some(path) => return Err(format!("Архив не найден: {}", path.display())),
+        None => find_release_zip(base_dir, Some(CURRENT_VERSION)).ok_or_else(|| {
+            format!(
+                "Не найден архив {RELEASE_ZIP_PREFIX}v*.zip новее текущей версии v{CURRENT_VERSION}. \
+                 Скачайте архив из раздела Releases или укажите путь: --install-zip <путь к ZIP>"
+            )
+        })?,
+    };
+    println!("[+] Найден архив обновления: {}", path.display());
+    install_from_zip(base_dir, &path)
 }
 
 /// Performs interactive or CLI self-update to `release`, replacing legacy scheduled tasks cleanly.
@@ -1097,6 +1203,30 @@ mod tests {
         assert!(
             script.find("--stop-update-processes").unwrap() < script.find("robocopy.exe").unwrap()
         );
+    }
+
+    #[test]
+    fn release_zip_discovery_ignores_stale_and_foreign_archives() {
+        let dir = std::env::temp_dir().join(format!("ztb_findzip_{:016x}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Nothing yet: the search must not invent a path.
+        assert!(find_release_zip(&dir, None).is_none());
+
+        std::fs::write(dir.join("zapret-lan-bridge-v1.10.zip"), b"old").unwrap();
+        std::fs::write(dir.join("unrelated-v9.99.zip"), b"x").unwrap();
+        let old = find_release_zip(&dir, Some("1.39.0")).expect("newer archive");
+        assert_eq!(old.file_name().unwrap(), "zapret-lan-bridge-v1.10.zip");
+
+        // A stale archive must be filtered out when a minimum version is required.
+        assert!(find_release_zip(&dir, Some("1.40.0")).is_none());
+
+        std::fs::write(dir.join("zapret-lan-bridge-v1.41.zip"), b"newer-build").unwrap();
+        let newest = find_release_zip(&dir, Some("1.39.0")).expect("newest archive");
+        assert_eq!(newest.file_name().unwrap(), "zapret-lan-bridge-v1.41.zip");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

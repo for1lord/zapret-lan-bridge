@@ -105,13 +105,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return command_result(menu::cmd_self_update(&base_dir));
     }
     if let Some(pos) = args.iter().position(|a| a == "--install-zip") {
-        let Some(path) = args.get(pos + 1) else {
-            eprintln!("[!] Укажите путь к архиву: ZapretTVBridge.exe --install-zip C:\\путь\\zapret-lan-bridge-v1.40.zip");
-            return command_result(false);
-        };
-        return match zapret_tv_bridge_rs::updater::install_from_zip(
+        // The path is optional: without it the newest downloaded `zapret-lan-bridge-v*.zip` is
+        // searched for in the install/shell folders, so no machine-specific path is needed.
+        let path = args
+            .get(pos + 1)
+            .filter(|arg| !arg.starts_with("--"))
+            .map(std::path::PathBuf::from);
+        return match zapret_tv_bridge_rs::updater::install_from_zip_or_find(
             &base_dir,
-            std::path::Path::new(path),
+            path.as_deref(),
         ) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -241,7 +243,7 @@ fn print_help() {
     );
     println!("  --check-update     Check GitHub Releases for a newer version");
     println!("  --update           Download and install the latest release (replaces old tasks)");
-    println!("  --install-zip PATH Install an already downloaded release ZIP (stops processes first)");
+    println!("  --install-zip [PATH] Install a downloaded release ZIP (auto-detected if PATH is omitted)");
     println!("  --test             Run network latency and DNS tests");
     println!("  -h, --help         Print help information");
     println!("  -v, --version      Print version information\n");

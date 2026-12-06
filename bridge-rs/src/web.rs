@@ -718,6 +718,8 @@ struct ZapretConfigResponse {
     pc_proxy_lan_url: String,
     /// `false` means the bridge does not come back after a Windows reboot.
     autostart_enabled: bool,
+    /// A newer release archive was found locally and can be installed with one click.
+    update_zip_available: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -808,6 +810,15 @@ async fn zapret_config_get_handler(
                 format!("http://{host}:{proxy_port}/proxy.pac")
             },
             autostart_enabled: crate::menu::is_startup_enabled(),
+            update_zip_available: crate::updater::find_release_zip(
+                &base_dir,
+                Some(crate::updater::CURRENT_VERSION),
+            )
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+            }),
         }
     })
     .await;
@@ -1066,6 +1077,17 @@ async fn zapret_tools_post_handler(
                 } else {
                     Err("Не удалось остановить службу Zapret.".to_string())
                 }
+            }
+            "install_update" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                crate::updater::install_from_zip_or_find(&base_dir, None)?;
+                Ok(
+                    "Установщик запущен в отдельном окне: шлюз будет остановлен, файлы заменены, \
+                     после чего новая версия стартует сама."
+                        .to_string(),
+                )
             }
             "enable_autostart" => {
                 if !cfg!(windows) || !crate::menu::is_admin() {
