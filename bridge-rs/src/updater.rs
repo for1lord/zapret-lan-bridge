@@ -1077,17 +1077,18 @@ mod tests {
         // Self-update removes its own download; a user-supplied archive must be kept.
         assert!(script.contains("del /f /q"));
         let from_zip = build_update_batch_script(
-            Path::new("C:\\stage"),
-            Path::new("C:\\target"),
-            Path::new("C:\\Users\\me\\Downloads\\zapret-lan-bridge-v1.39.2.zip"),
-            Path::new("C:\\tmp"),
+            Path::new(r"C:\stage"),
+            Path::new(r"C:\target"),
+            Path::new(r"C:\Users\me\Downloads\zapret-lan-bridge-v1.39.3.zip"),
+            Path::new(r"C:\tmp"),
             true,
             None,
             false,
             "из ZIP",
             false,
         );
-        assert!(!from_zip.contains("del /f /q \"C:\\Users\\me\\Downloads"));
+        // The user's own archive must not be deleted by the installer.
+        assert!(!from_zip.contains("Downloads"));
         assert!(script.contains(":update_failed\r\n"));
         assert!(
             script.find("--stop-service").unwrap()
