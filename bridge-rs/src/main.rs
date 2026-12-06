@@ -104,6 +104,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|a| a == "--update" || a == "--self-update") {
         return command_result(menu::cmd_self_update(&base_dir));
     }
+    if let Some(pos) = args.iter().position(|a| a == "--install-zip") {
+        let Some(path) = args.get(pos + 1) else {
+            eprintln!("[!] Укажите путь к архиву: ZapretTVBridge.exe --install-zip C:\\путь\\zapret-lan-bridge-v1.40.zip");
+            return command_result(false);
+        };
+        return command_result(zapret_tv_bridge_rs::updater::install_from_zip(
+            &base_dir,
+            std::path::Path::new(path),
+        ));
+    }
 
     // 3. Interactive Menu Mode
     // Default when double-clicked in Windows Explorer or run without arguments in an interactive console
@@ -225,6 +235,7 @@ fn print_help() {
     );
     println!("  --check-update     Check GitHub Releases for a newer version");
     println!("  --update           Download and install the latest release (replaces old tasks)");
+    println!("  --install-zip PATH Install an already downloaded release ZIP (stops processes first)");
     println!("  --test             Run network latency and DNS tests");
     println!("  -h, --help         Print help information");
     println!("  -v, --version      Print version information\n");

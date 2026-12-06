@@ -687,6 +687,7 @@ pub fn build_update_batch_script(
     strategy: Option<&str>,
     was_running: bool,
     version_label: &str,
+    delete_zip: bool,
 ) -> String {
     let batch_path = |path: &Path| {
         path.to_string_lossy()
@@ -701,6 +702,12 @@ pub fn build_update_batch_script(
     // Always re-register the task: an updated install that stops autostarting looks broken, and a
     // PC PAC left enabled would point at a bridge that never comes back after a reboot.
     let _ = had_startup;
+    // A user-supplied archive (`--install-zip`) belongs to the user; only self-update deletes it.
+    let zip_cleanup_line = if delete_zip {
+        format!("del /f /q \"{zip_s}\" >nul 2>&1\r\n")
+    } else {
+        String::new()
+    };
     let startup_line = format!(
         "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
          \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
@@ -757,7 +764,8 @@ pub fn build_update_batch_script(
          {start_line}\
          timeout /t 3 >nul\r\n\
          del /f /q \"{target_s}\\bin\\ZapretTVBridge_old.exe\" >nul 2>&1\r\n\
-         del /f /q \"{zip_s}\" >nul 2>&1\r\n\
+         {zip_cleanup_line}\
+\
          rmdir /s /q \"{stage_base_s}\" >nul 2>&1\r\n\
          echo.\r\n\
          echo [+] Программа успешно обновлена до версии {version_label}!\r\n\
@@ -788,6 +796,67 @@ pub fn build_update_batch_script(
          pause\r\n\
          exit /b 1\r\n"
     )
+}
+
+/// Installs a release ZIP that the user already downloaded (`--install-zip`).
+///
+/// Unpacking the archive over the installed folder in Explorer fails whenever the bridge is
+/// running: `bin\ZapretTVBridge.exe` is memory-mapped, so Windows refuses to replace the `bin`
+/// directory and shows "Нет доступа к целевой папке". This reuses the same detached installer as
+/// the self-update, which stops everything first, swaps the files, and restarts the bridge.
+pub fn install_from_zip(base_dir: &Path, zip_path: &Path) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Установка из ZIP доступна только в Windows".into());
+    }
+    if !zip_path.is_file() {
+        return Err(format!("Архив не найден: {}", zip_path.display()));
+    }
+
+    let temp_dir = protected_update_dir()?;
+    let stage_base = temp_dir.join("package");
+    let stage_root = extract_zip_to_dir(zip_path, &stage_base)?;
+    preserve_user_state_in_stage(base_dir, &stage_root);
+
+    let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
+    let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
+    let strategy_to_apply = if !active_strategy.is_empty()
+        && active_strategy
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b))
+    {
+        Some(active_strategy)
+    } else {
+        None
+    };
+
+    let cmd_content = build_update_batch_script(
+        &stage_root,
+        base_dir,
+        zip_path,
+        &stage_base,
+        crate::menu::is_startup_enabled(),
+        strategy_to_apply.as_deref(),
+        bridge_running || zapret_running,
+        "из ZIP",
+        false,
+    );
+    let script_path = temp_dir.join("apply.cmd");
+    std::fs::write(&script_path, cmd_content.as_bytes())
+        .map_err(|e| format!("Не удалось записать сценарий установки: {e}"))?;
+
+    println!("[*] Запуск установки из ZIP и замена задач Планировщика...");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+        Command::new("cmd.exe")
+            .args(["/d", "/c"])
+            .arg(&script_path)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Performs interactive or CLI self-update to `release`, replacing legacy scheduled tasks cleanly.
@@ -846,6 +915,7 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         strategy_to_apply.as_deref(),
         bridge_running || zapret_running,
         &format!("v{}", release.version),
+        true,
     );
 
     let script_path = temp_dir.join("apply.cmd");
@@ -971,6 +1041,7 @@ mod tests {
             Some("general (ALT12)"),
             true,
             "v1.20",
+            true,
         );
         assert!(script.contains("--stop-service || goto :update_failed"));
         assert!(script.contains("--stop || goto :update_failed"));
@@ -1000,8 +1071,23 @@ mod tests {
             None,
             false,
             "v1.39.2",
+            true,
         );
         assert!(without_startup.contains("--startup-enable"));
+        // Self-update removes its own download; a user-supplied archive must be kept.
+        assert!(script.contains("del /f /q"));
+        let from_zip = build_update_batch_script(
+            Path::new("C:\\stage"),
+            Path::new("C:\\target"),
+            Path::new("C:\\Users\\me\\Downloads\\zapret-lan-bridge-v1.39.2.zip"),
+            Path::new("C:\\tmp"),
+            true,
+            None,
+            false,
+            "из ZIP",
+            false,
+        );
+        assert!(!from_zip.contains("del /f /q \"C:\\Users\\me\\Downloads"));
         assert!(script.contains(":update_failed\r\n"));
         assert!(
             script.find("--stop-service").unwrap()
