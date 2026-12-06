@@ -1094,7 +1094,12 @@ async fn zapret_tools_post_handler(
                     return Err("Требуются ОС Windows и права Администратора.".to_string());
                 }
                 if crate::menu::cmd_startup(true, &base_dir) {
-                    Ok("Автозапуск включён: шлюз будет стартовать вместе с Windows.".to_string())
+                    // Recreating the task fixes a task whose action failed at the last logon.
+                    Ok(
+                        "Автозапуск включён: шлюз будет стартовать вместе с Windows. \
+                         Перезагрузитесь, чтобы проверить."
+                            .to_string(),
+                    )
                 } else {
                     Err("Не удалось создать задачу автозапуска в Планировщике Windows.".to_string())
                 }

@@ -1311,6 +1311,7 @@ pub fn cmd_start(base_dir: &Path) -> bool {
         Ok(child) => child,
         Err(e) => {
             eprintln!("[!] Ошибка запуска фонового процесса: {e}");
+            crate::logger::append_daemon_log(base_dir, &format!("start failed: spawn error: {e}"));
             return false;
         }
     };
@@ -1320,6 +1321,10 @@ pub fn cmd_start(base_dir: &Path) -> bool {
         match child.try_wait() {
             Ok(Some(status)) => {
                 eprintln!("[!] Шлюз завершился до запуска: {status}. См. tv_proxy.log.");
+                crate::logger::append_daemon_log(
+                    base_dir,
+                    &format!("start failed: daemon exited early: {status}"),
+                );
                 return false;
             }
             Err(e) => {
@@ -1336,6 +1341,10 @@ pub fn cmd_start(base_dir: &Path) -> bool {
     let _ = child.kill();
     let _ = child.wait();
     eprintln!("[!] Шлюз не подтвердил запуск. Проверьте доступность портов и права записи в папку программы (tv_proxy.log).");
+    crate::logger::append_daemon_log(
+        base_dir,
+        "start failed: daemon did not publish tv_proxy.pid in time",
+    );
     false
 }
 
@@ -1514,8 +1523,68 @@ pub fn cmd_status(base_dir: &Path) {
             "[ОТКЛЮЧЕНА — после перезагрузки шлюз не запустится. Включите: --startup-enable]"
         }
     );
+    if startup_enabled {
+        if let Some(last) = startup_task_last_result() {
+            match last.0 {
+                // 0 = success, 267008 = still running (the task action already returned).
+                0 | 267008 => println!("  Автозапуск:     последний запуск {:?} — успешно", last.1),
+                code => println!(
+                    "  Автозапуск:     последний запуск {:?} — ошибка Планировщика {code}",
+                    last.1
+                ),
+            }
+        }
+    }
     println!("  --------------------------------------------------");
     println!();
+}
+
+/// Returns `DOMAIN\\User` of the account running this process, as `schtasks /ru` expects it.
+fn current_user_account() -> Option<String> {
+    let user = std::env::var("USERNAME").ok().filter(|u| !u.is_empty())?;
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() && !domain.eq_ignore_ascii_case("WORKGROUP") => {
+            Some(format!("{domain}\\{user}"))
+        }
+        _ => Some(user),
+    }
+}
+
+/// Reads the exit code and finish time of the last `Zapret_TV_Bridge` task run.
+///
+/// A logon autostart is silent, so without this the user only sees "it did not start" with no way
+/// to tell a missing task from a task whose action failed.
+pub fn startup_task_last_result() -> Option<(i64, String)> {
+    // `schtasks` prints field names in the system language, so the state is read through
+    // PowerShell, whose property names do not depend on the Windows display language.
+    let mut cmd = Command::new("powershell");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$i = Get-ScheduledTaskInfo -TaskName 'Zapret_TV_Bridge' -ErrorAction Stop; \
+             $t = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 1999) { $i.LastRunTime.ToString('yyyy-MM-dd HH:mm') } else { '' }; \
+             Write-Output ($i.LastTaskResult.ToString() + '|' + $t)",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains('|'))?;
+    let (code, when) = line.split_once('|')?;
+    Some((
+        code.trim().parse::<i64>().ok()?,
+        if when.trim().is_empty() {
+            "—".to_string()
+        } else {
+            when.trim().to_string()
+        },
+    ))
 }
 
 /// Toggles Windows autostart.
@@ -1557,52 +1626,60 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
         .args(["config", "zapret", "depend=", "BFE/Tcpip"])
         .output();
 
-    // Launch `ZapretTVBridge.exe --start` directly via Task Scheduler (`CreateProcess`,
-    // `SYSTEM` account, `ONLOGON`). Unlike `wscript.exe` + `WScript.Shell.Run`, Task Scheduler
-    // does not go through `ShellExecuteEx` / Attachment Manager, so Windows never displays an
-    // "Open File - Security Warning" or UAC confirmation dialog on reboot, and `--start` spawns
-    // `--daemon` with `CREATE_NO_WINDOW` (zero console flash).
+    // Launch `ZapretTVBridge.exe --start` directly via Task Scheduler (`CreateProcess`, `ONLOGON`).
+    // Unlike `wscript.exe` + `WScript.Shell.Run`, Task Scheduler does not go through
+    // `ShellExecuteEx` / Attachment Manager, so Windows never displays an "Open File - Security
+    // Warning" or UAC confirmation dialog on reboot, and `--start` spawns `--daemon` with
+    // `CREATE_NO_WINDOW` (zero console flash).
+    //
+    // The task runs as the invoking user, not `SYSTEM`. The daemon writes `tv_proxy.pid`/`ip` and
+    // logs into the program folder; a `SYSTEM`-run daemon inherits a different profile and cannot
+    // inherit the desktop session, which is what makes a logon launch look like "nothing started"
+    // even though the task succeeded. The account is only passed when it is known.
     let action = format!("\"{}\" --start", exe.display());
-    let mut task = Command::new("schtasks");
-    #[cfg(windows)]
-    task.creation_flags(CREATE_NO_WINDOW);
-    let registered = task
-        .args([
-            "/create",
-            "/tn",
-            "Zapret_TV_Bridge",
-            "/tr",
-            &action,
-            "/sc",
-            "onlogon",
-            "/ru",
-            "SYSTEM",
-            "/rl",
-            "highest",
-            "/f",
-        ])
-        .output()
-        .is_ok_and(|out| out.status.success())
-        || {
-            let mut fallback = Command::new("schtasks");
-            #[cfg(windows)]
-            fallback.creation_flags(CREATE_NO_WINDOW);
-            command_succeeded(
-                fallback.args([
-                    "/create",
-                    "/tn",
-                    "Zapret_TV_Bridge",
-                    "/tr",
-                    &action,
-                    "/sc",
-                    "onlogon",
-                    "/rl",
-                    "highest",
-                    "/f",
-                ]),
-                "Создание задачи автозапуска",
-            )
-        };
+    let account = current_user_account();
+    let mut attempts: Vec<Vec<String>> = Vec::new();
+    if let Some(user) = &account {
+        attempts.push(vec![
+            "/create".into(),
+            "/tn".into(),
+            "Zapret_TV_Bridge".into(),
+            "/tr".into(),
+            action.clone(),
+            "/sc".into(),
+            "onlogon".into(),
+            "/ru".into(),
+            user.clone(),
+            "/rl".into(),
+            "highest".into(),
+            "/f".into(),
+        ]);
+    }
+    // No account or the interactive one failed: fall back to the SYSTEM task.
+    attempts.push(vec![
+        "/create".into(),
+        "/tn".into(),
+        "Zapret_TV_Bridge".into(),
+        "/tr".into(),
+        action.clone(),
+        "/sc".into(),
+        "onlogon".into(),
+        "/ru".into(),
+        "SYSTEM".into(),
+        "/rl".into(),
+        "highest".into(),
+        "/f".into(),
+    ]);
+    let mut registered = false;
+    for args in &attempts {
+        let mut cmd = Command::new("schtasks");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if command_succeeded(cmd.args(args), "Создание задачи автозапуска") {
+            registered = true;
+            break;
+        }
+    }
     if !registered {
         return false;
     }
@@ -2341,5 +2418,26 @@ mod tests {
             assert!(dummy_exe.is_file());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn logon_task_runs_as_the_invoking_user_not_system() {
+        // `--start` writes tv_proxy.pid and the log next to the program; a SYSTEM task would run
+        // in another profile and silently fail, so the interactive account must be preferred.
+        let account = current_user_account();
+        assert!(account.is_none() || !account.as_deref().unwrap().eq_ignore_ascii_case("SYSTEM"));
+    }
+
+    #[test]
+    fn user_account_is_qualified_for_schtasks() {
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let account = current_user_account().expect("account");
+        assert!(account.ends_with(&user));
+        assert!(!account.starts_with("WORKGROUP\\"));
     }
 }

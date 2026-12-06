@@ -907,7 +907,15 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         title: "Автозапуск при входе в Windows".into(),
         level: if autostart { "ok".into() } else { "warn".into() },
         detail: if autostart {
-            "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически.".into()
+            match menu::startup_task_last_result() {
+                Some((0 | 267008, when)) => format!(
+                    "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически. Последний запуск: {when} — успешно."
+                ),
+                Some((code, when)) => format!(
+                    "Задача Zapret_TV_Bridge есть, но последний запуск ({when}) завершился кодом {code}. Нажмите «Включить автозапуск», чтобы пересоздать задачу, и перезагрузитесь."
+                ),
+                None => "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически.".into(),
+            }
         } else {
             "Автозапуск не настроен: после перезагрузки шлюз не поднимется сам, и локальная панель, PAC и прокси на 8080 будут недоступны. Нажмите «Включить автозапуск».".into()
         },
