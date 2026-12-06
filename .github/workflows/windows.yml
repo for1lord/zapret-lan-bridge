@@ -225,18 +225,24 @@ jobs:
             throw 'Unexpected release ZIP name'
           }
           $tag = $Matches[1]
-          # Drafts are listed through REST: a draft has no tag yet, so it does not answer to
-          # `gh release view <tag>`.
+          # The step is self-sufficient: it finds the draft for this version by name (drafts have
+          # no tag yet, so `gh release view <tag>` cannot see them) and creates one when the release
+          # does not exist. A published release is never modified.
           $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not list releases' }
-          $draft = @($releases | Where-Object { $_.tag_name -eq $tag }) | Select-Object -First 1
-          if (-not $draft) { Write-Host 'No release draft to populate'; exit 0 }
-          Write-Host "Draft: $($draft.id) tag='$($draft.tag_name)' target='$($draft.target_commitish)' draft=$($draft.draft)"
-          if (!$draft.draft -or $draft.target_commitish -ne $env:GITHUB_SHA) {
-            Write-Host 'The release is published or targets a different commit; no assets were changed'
+          $release = @($releases | Where-Object { $_.tag_name -eq $tag -or $_.name -like "$tag *" }) | Select-Object -First 1
+          if ($release -and !$release.draft) {
+            Write-Host "$tag is already published; no assets were changed"
             exit 0
           }
-          $assets = @(Get-ChildItem -LiteralPath release -File)
+          if (-not $release) {
+            $payload = @{ tag_name = $tag; name = $tag; draft = $true; target_commitish = $env:GITHUB_SHA } | ConvertTo-Json -Compress
+            $payload | Out-File -Encoding utf8 payload.json
+            $release = gh api -X POST "repos/$env:GITHUB_REPOSITORY/releases" --input payload.json | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "Could not create the $tag draft" }
+          }
+          Write-Host "Draft: $($release.id) tag='$($release.tag_name)' target='$($release.target_commitish)'"
+          $assets = @(Get-ChildItem -LiteralPath release -File | Where-Object { $_.Name -like 'zapret-lan-bridge-*' })
           $paths = @($assets | ForEach-Object { $_.FullName })
-          gh release upload $tag @paths --clobber --repo $env:GITHUB_REPOSITORY
+          gh release upload $release.tag_name @paths --clobber --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Could not attach files to the release draft' }
