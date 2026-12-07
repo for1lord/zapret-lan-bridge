@@ -24,7 +24,7 @@ jobs:
           cargo test --locked --lib --bins 2>&1 | Tee-Object -FilePath cargo-test.log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            Get-Content cargo-test.log | Select-String -Pattern 'error\[|error:|panicked at|FAILED|left:|right:' | ForEach-Object {
+            Get-Content cargo-test.log | Select-String -Pattern 'error\[|error:|panicked at|FAILED|left:|right:|-->|expected|found' | ForEach-Object {
               Write-Output "::error title=cargo test::$($_.Line)"
             }
           }
