@@ -47,8 +47,7 @@ pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -
     let exclude_refs: Vec<&str> = user_excludes.iter().map(String::as_str).collect();
     script.push_str(&js_array("BRIDGE_USER_TARGETS", &target_refs));
     script.push_str(&js_array("BRIDGE_USER_EXCLUDES", &exclude_refs));
-    script.push_str(
-        r#"FindProxyForURL = (function (inner) {
+    let inner_override = r#"FindProxyForURL = (function (inner) {
     return function (url, host) {
         var h = String(host).toLowerCase();
         // User rules win over the generic policy in both directions.
@@ -62,8 +61,8 @@ pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -
     };
 })(FindProxyForURL);
 "#
-        .replace("{proxy}", &format!("{host}:{proxy_port}; DIRECT")),
-    );
+    .replace("{proxy}", &format!("{host}:{proxy_port}; DIRECT"));
+    script.push_str(&inner_override);
     script
 }
 
