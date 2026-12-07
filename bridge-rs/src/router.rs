@@ -519,7 +519,7 @@ pub fn is_proxy_ip(ip: IpAddr) -> bool {
 
 /// True when `domain` is one the user added as a proxy target.
 pub fn is_proxy_domain(domain: &str) -> bool {
-    let Ok(norm) = NormalizedDomain::try_from_str(domain) else {
+    let Some(norm) = NormalizedDomain::try_from_str(domain) else {
         return false;
     };
     let bytes = norm.as_bytes();
