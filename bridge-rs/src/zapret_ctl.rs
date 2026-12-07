@@ -740,6 +740,157 @@ pub struct DiagnosticItem {
     pub detail: String,
 }
 
+/// State of one inbound firewall rule, read as flags instead of localized text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InboundRuleState {
+    pub name: String,
+    pub port: String,
+    pub exists: bool,
+    pub allows_inbound: bool,
+    pub allows_tcp: bool,
+    pub network_private: bool,
+    pub network_public: bool,
+    pub network_domain: bool,
+}
+
+impl InboundRuleState {
+    /// A rule only helps a phone when it allows TCP inbound on at least one LAN profile.
+    pub fn effective(&self) -> bool {
+        self.exists && self.allows_inbound && self.allows_tcp && (self.network_private || self.network_public)
+    }
+
+    fn usable_on_public(&self) -> bool {
+        self.effective() && self.network_public
+    }
+}
+
+/// All states together, so the caller can tell "no rule" from "rule blocked on a public network".
+#[derive(Debug, Clone, Default)]
+pub struct InboundRulesState {
+    pub rules: Vec<InboundRuleState>,
+}
+
+impl InboundRulesState {
+    pub fn all_ok(&self) -> bool {
+        !self.rules.is_empty() && self.rules.iter().all(InboundRuleState::usable_on_public)
+    }
+
+    pub fn any_missing(&self) -> bool {
+        self.rules.iter().filter(|rule| !rule.exists).count() > 0
+    }
+
+    /// Explains the state in terms a user can act on.
+    pub fn describe(&self, pac_url: &str) -> String {
+        if self.rules.is_empty() {
+            return "Правила брандмауэра не проверены.".into();
+        }
+        if self.all_ok() {
+            return format!(
+                "Правила для 8080/1080/1443 есть и действуют для частного и общедоступного профиля. Проверьте с телефона: {pac_url} должен открываться."
+            );
+        }
+        let private_only: Vec<&str> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.effective() && !rule.network_public)
+            .map(|rule| rule.port.as_str())
+            .collect();
+        let missing: Vec<&str> = self
+            .rules
+            .iter()
+            .filter(|rule| !rule.exists)
+            .map(|rule| rule.port.as_str())
+            .collect();
+        if !private_only.is_empty() && missing.is_empty() {
+            return format!(
+                "Правила для портов {} есть, но действуют только для «частной» сети. Если Windows считает Wi-Fi общедоступной, телефон блокируется — нажмите «Открыть порты».",
+                private_only.join(", ")
+            );
+        }
+        if !missing.is_empty() {
+            return format!(
+                "Нет правил брандмауэра для портов {}. Нажмите «Открыть порты» (или ZapretTVBridge.exe --firewall), иначе телефон не увидит шлюз.",
+                missing.join(", ")
+            );
+        }
+        "Правила брандмауэра есть, но не пропускают входящие TCP-подключения. Пересоздайте их: «Открыть порты».".into()
+    }
+}
+
+/// Parses `netsh advfirewall firewall show rule name=... verbose` output.
+///
+/// The output is localized, so the parser keys on the VALUE ("Inbound", "Allow", "TCP",
+/// "Private") rather than on the field names. Reading only for the words "Public" or
+/// "Общедоступ" - as an earlier version did - mixes up profiles and produces false alarms.
+pub fn parse_inbound_rule(output: &str, name: &str, port: &str) -> InboundRuleState {
+    let mut state = InboundRuleState {
+        name: name.to_string(),
+        port: port.to_string(),
+        ..Default::default()
+    };
+    for line in output.lines() {
+        let Some((_, value)) = line.split_once(':') else {
+            continue;
+        };
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("inbound") || token == "Входящее" {
+                state.allows_inbound = true;
+            } else if token.eq_ignore_ascii_case("allow") || token == "Разрешить" {
+                // netsh prints "Allow" alone or together with the profiles.
+                state.allows_inbound = true;
+            } else if token.eq_ignore_ascii_case("tcp") {
+                state.allows_tcp = true;
+            } else if token.eq_ignore_ascii_case("yes") || token == "Да" {
+                state.exists = true;
+            } else if token.eq_ignore_ascii_case("private") || token == "Частный" {
+                state.network_private = true;
+            } else if token.eq_ignore_ascii_case("public") || token == "Общедоступный" {
+                state.network_public = true;
+            } else if token.eq_ignore_ascii_case("domain") || token == "Домен" {
+                state.network_domain = true;
+            }
+        }
+        if value.contains(port) && !state.exists {
+            state.exists = true;
+        }
+    }
+    // A rule that is present prints its name; a missing one prints an error and no profile.
+    if state.network_private || state.network_public || state.network_domain {
+        state.exists = true;
+    }
+    state
+}
+
+/// Reads the three gateway rules from the firewall.
+pub fn inspect_inbound_rules() -> InboundRulesState {
+    let mut rules = Vec::new();
+    for (name, port) in [
+        ("Zapret TV Bridge (8080)", "8080"),
+        ("Zapret TV Bridge SOCKS5 (1080)", "1080"),
+        ("Zapret TV Bridge Telegram (1443)", "1443"),
+    ] {
+        let mut cmd = Command::new("netsh");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={name}"),
+                "verbose",
+            ])
+            .output();
+        let text = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        rules.push(parse_inbound_rule(&text, name, port));
+    }
+    InboundRulesState { rules }
+}
+
 /// Builds a ready-to-install Apple configuration profile pointing at the gateway PAC.
 ///
 /// iOS and iPadOS have no "proxy auto-configuration" field in Settings: the PAC address can only be
@@ -969,35 +1120,28 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         Duration::from_millis(1200),
     )
     .is_ok();
-    // Firewall profile: a phone on an "Общедоступная" network cannot reach the gateway at all,
-    // which is what "auto and manual both fail" looks like.
-    let mut netsh = Command::new("netsh");
-    #[cfg(windows)]
-    netsh.creation_flags(CREATE_NO_WINDOW);
-    let rule_dump = netsh
-        .args([
-            "advfirewall",
-            "firewall",
-            "show",
-            "rule",
-            "name=Zapret TV Bridge (8080)",
-        ])
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
-        .unwrap_or_default();
-    let has_rule = rule_dump.contains("8080");
-    // "Public" is localised ("Общедоступная"); both words are accepted.
-    let covers_public = rule_dump.contains("Public") || rule_dump.contains("Общедоступ");
-    let firewall_ok = has_rule && covers_public;
+    // Firewall: a phone on an "Общедоступная" network cannot reach the gateway at all, which is
+    // what "auto and manual both fail" looks like.
+    let rules = inspect_inbound_rules();
     items.push(DiagnosticItem {
         id: "lan_firewall".into(),
         title: "Доступ с телефона и телевизора".into(),
-        level: if firewall_ok { "ok".into() } else { "error".into() },
-        detail: if firewall_ok {
-            format!("Правило для портов шлюза добавлено (профили частный и общедоступный). Проверить с телефона: {pac_url} должен открываться.")
+        level: if rules.all_ok() {
+            "ok".into()
+        } else if rules.any_missing() {
+            "error".into()
         } else {
-            "Правила брандмауэра для портов 8080/1080/1443 не найдены. Если сеть помечена как «Общедоступная», Windows блокирует телефон. Нажмите «Открыть порты» или: ZapretTVBridge.exe --firewall".into()
+            "warn".into()
         },
+        detail: rules.describe(&pac_url),
+    });
+    items.push(DiagnosticItem {
+        id: "lan_network".into(),
+        title: "Сеть, к которой подключён ПК".into(),
+        level: "ok".into(),
+        detail: format!(
+            "Локальный адрес: {lan_ip}. Телефон должен быть в той же сети (тот же Wi-Fi), тогда шлюз виден по адресу {pac_url}."
+        ),
     });
     items.push(DiagnosticItem {
         id: "lan_pac".into(),
@@ -1005,7 +1149,7 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         level: if pac_ok { "ok".into() } else { "error".into() },
         detail: if pac_ok {
             format!(
-                "Шлюз отвечает на LAN-адресе. Ссылка для iPhone — {pac_url}; для iOS её нужно ставить профилем, а не вводить в настройках: у iPhone нет поля автонастройки прокси."
+                "Шлюз отвечает на LAN-адресе, PAC доступен по {pac_url}. Если телефон его не получает, проверьте, что он в той же сети и не в режиме «только мобильные данные»."
             )
         } else {
             format!(
@@ -1117,6 +1261,68 @@ fn probe_tcp_ip(name: &str, ip_s: &str, port: u16) -> ProbeTargetResult {
             status: format!("Timeout / {e}"),
             latency_ms: started.elapsed().as_millis() as u64,
         },
+    }
+}
+
+#[cfg(test)]
+mod firewall_rule_tests {
+    use super::*;
+
+    // Real `netsh advfirewall firewall show rule name="Zapret TV Bridge (8080)" verbose` output,
+    // Russian locale, rule created for the private profile only.
+    const PRIVATE_ONLY: &str = r#"
+Правило:
+----------------------------------------------------------------------
+Имя правила:                          Zapret TV Bridge (8080)
+----------------------------------------------------------------------
+Включено:                             Да
+Направление:                          Входящее
+Профили:                              Частный
+Группирование:                        Нет
+ЛокальныйIP:                          Любой
+УдаленныйIP:                          Локальная подсеть
+Протокол:                             TCP
+Локальныйпорт:                        8080
+---------------------------------------------------------------------
+"#;
+
+    #[test]
+    fn private_only_rule_is_not_reported_as_missing() {
+        // A rule that exists but omits the public profile was reported as "not found", which sent
+        // the user to a page that already had the rule. The port must be read as a state.
+        let state = parse_inbound_rule(PRIVATE_ONLY, "Zapret TV Bridge (8080)", "8080");
+        assert!(state.exists);
+        assert!(state.effective());
+        assert!(!state.network_public);
+        let all = InboundRulesState {
+            rules: vec![state],
+        };
+        assert!(!all.all_ok());
+        assert!(!all.any_missing());
+        let text = all.describe("http://192.168.3.2:8080/proxy.pac");
+        assert!(text.contains("частной"), "unexpected: {text}");
+        assert!(!text.contains("Нет правил"), "unexpected: {text}");
+    }
+
+    #[test]
+    fn both_profiles_are_reported_ok() {
+        let both = PRIVATE_ONLY.replace("Профили:                              Частный", "Профили:                              Частный, Общедоступный");
+        let state = parse_inbound_rule(&both, "Zapret TV Bridge (8080)", "8080");
+        assert!(state.network_private && state.network_public && state.effective());
+        let all = InboundRulesState { rules: vec![state] };
+        assert!(all.all_ok());
+        assert!(!all.any_missing());
+    }
+
+    #[test]
+    fn missing_rule_is_reported_as_missing() {
+        let error = "Правило с указанным именем не найдено: Zapret TV Bridge (8080).";
+        let state = parse_inbound_rule(error, "Zapret TV Bridge (8080)", "8080");
+        assert!(!state.exists);
+        assert!(!state.effective());
+        let all = InboundRulesState { rules: vec![state] };
+        assert!(all.any_missing());
+        assert!(all.describe("http://192.168.3.2:8080/proxy.pac").contains("Нет правил"));
     }
 }
 
