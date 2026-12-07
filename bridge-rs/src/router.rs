@@ -476,13 +476,6 @@ pub struct SmartRouter {
     user_domains: Arc<RwLock<HashSet<String>>>,
     exclude_domains: Arc<RwLock<HashSet<String>>>,
     auto_added_domains: Arc<RwLock<HashSet<String>>>,
-    /// Domains the user added as "через прокси" (user list + auto-detected).
-    ///
-    /// Kept process-wide so [`route_known_ip`] can keep track of the addresses those domains
-    /// resolve to: a site reached by IP (CDN, image host, media player) has no hostname, and an
-    /// IP that is missing from the lists would otherwise be sent straight to the provider, which
-    /// is what makes a page load while its previews and player do not.
-    proxy_domains: &'static RwLock<HashSet<String>>,
     target_v4: Vec<Ipv4Interval>,
     exclude_v4: Vec<Ipv4Interval>,
     target_v6: Vec<Ipv6Interval>,
@@ -491,10 +484,12 @@ pub struct SmartRouter {
 }
 
 /// Domains routed through the gateway because the user added them ("через прокси").
-static PROXY_DOMAINS: RwLock<HashSet<String>> = RwLock::new(HashSet::new());
+static PROXY_DOMAINS: std::sync::LazyLock<RwLock<HashSet<String>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// Addresses seen for those domains, so an IP-only request stays on the gateway.
-static PROXY_IPS: RwLock<HashSet<IpAddr>> = RwLock::new(HashSet::new());
+static PROXY_IPS: std::sync::LazyLock<RwLock<HashSet<IpAddr>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashSet::new()));
 
 const MAX_PROXY_IPS: usize = 4096;
 
@@ -886,7 +881,6 @@ impl SmartRouter {
             user_domains: Arc::new(RwLock::new(HashSet::new())),
             exclude_domains: Arc::new(RwLock::new(HashSet::new())),
             auto_added_domains: Arc::new(RwLock::new(HashSet::new())),
-            proxy_domains: &PROXY_DOMAINS,
             target_v4: Vec::new(),
             exclude_v4: Vec::new(),
             target_v6: Vec::new(),
