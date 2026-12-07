@@ -969,6 +969,36 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         Duration::from_millis(1200),
     )
     .is_ok();
+    // Firewall profile: a phone on an "Общедоступная" network cannot reach the gateway at all,
+    // which is what "auto and manual both fail" looks like.
+    let mut netsh = Command::new("netsh");
+    #[cfg(windows)]
+    netsh.creation_flags(CREATE_NO_WINDOW);
+    let rule_dump = netsh
+        .args([
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=Zapret TV Bridge (8080)",
+        ])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).to_string())
+        .unwrap_or_default();
+    let has_rule = rule_dump.contains("8080");
+    // "Public" is localised ("Общедоступная"); both words are accepted.
+    let covers_public = rule_dump.contains("Public") || rule_dump.contains("Общедоступ");
+    let firewall_ok = has_rule && covers_public;
+    items.push(DiagnosticItem {
+        id: "lan_firewall".into(),
+        title: "Доступ с телефона и телевизора".into(),
+        level: if firewall_ok { "ok".into() } else { "error".into() },
+        detail: if firewall_ok {
+            format!("Правило для портов шлюза добавлено (профили частный и общедоступный). Проверить с телефона: {pac_url} должен открываться.")
+        } else {
+            "Правила брандмауэра для портов 8080/1080/1443 не найдены. Если сеть помечена как «Общедоступная», Windows блокирует телефон. Нажмите «Открыть порты» или: ZapretTVBridge.exe --firewall".into()
+        },
+    });
     items.push(DiagnosticItem {
         id: "lan_pac".into(),
         title: "PAC для телефона и телевизора".into(),

@@ -143,6 +143,11 @@
         <button type="button" class="button secondary" data-zctool="enable_tcp_timestamps">Включить TCP Timestamps</button>
       </div>
       <div class="zc-card">
+        <h4>Доступ с телефона и телевизора</h4>
+        <p class="hint">Если на телефоне не открывается даже адрес шлюза или PAC не загружается, значит Windows блокирует входящие: правило брандмауэра должно действовать и для «общедоступной» сети, а не только для «частной».</p>
+        <button type="button" class="button secondary" data-zctool="open_firewall">Открыть порты 8080/1080/1443</button>
+      </div>
+      <div class="zc-card">
         <h4>Установка скачанного обновления</h4>
         <p class="hint">Если вы уже скачали <code>zapret-lan-bridge-v*.zip</code>, распаковывать его вручную не нужно: установщик сам остановит службу и шлюз, заменит файлы и запустит новую версию. Архив ищется в папке программы, «Загрузках», «Рабочем столе», «Документах» и во временной папке — путь указывать не требуется.</p>
         <p class="hint" id="zc-update-zip-state"></p>

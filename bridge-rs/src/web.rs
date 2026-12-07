@@ -1098,6 +1098,16 @@ async fn zapret_tools_post_handler(
                 crate::zapret_ctl::enable_tcp_timestamps()?;
                 Ok("Глобальные метки TCP Timestamps успешно включены.".to_string())
             }
+            "open_firewall" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                if crate::menu::cmd_firewall() {
+                    Ok("Порты 8080/1080/1443 открыты для локальной сети (частный и общедоступный профиль).".to_string())
+                } else {
+                    Err("Не удалось добавить правила брандмауэра.".to_string())
+                }
+            }
             "stop_service" => {
                 if !cfg!(windows) || !crate::menu::is_admin() {
                     return Err("Требуются ОС Windows и права Администратора.".to_string());

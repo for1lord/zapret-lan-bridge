@@ -1749,7 +1749,9 @@ pub fn cmd_firewall() -> bool {
             "action=allow",
             "protocol=TCP",
             &format!("localport={port}"),
-            "profile=private",
+            // Both profiles: Windows classifies a fresh Wi-Fi as "public" until the user marks it
+            // private, and a phone on the same router is then silently blocked from the gateway.
+            "profile=private,public",
             "remoteip=localsubnet",
         ]);
         if port != "1443" {
@@ -1758,7 +1760,7 @@ pub fn cmd_firewall() -> bool {
         ok &= command_succeeded(&mut cmd, &format!("Правило брандмауэра для TCP {port}"));
     }
     if ok {
-        println!("[+] Добавлены правила TCP 8080, 1080 и 1443 для частной локальной сети.");
+        println!("[+] Добавлены правила TCP 8080, 1080 и 1443 для локальной сети (частный и общедоступный профиль).");
     }
     ok
 }
