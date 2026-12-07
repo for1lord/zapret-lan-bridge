@@ -823,6 +823,7 @@ impl InboundRulesState {
 /// "Private") rather than on the field names. Reading only for the words "Public" or
 /// "Общедоступ" - as an earlier version did - mixes up profiles and produces false alarms.
 pub fn parse_inbound_rule(output: &str, name: &str, port: &str) -> InboundRuleState {
+    let _ = port;
     let mut state = InboundRuleState {
         name: name.to_string(),
         port: port.to_string(),
@@ -851,11 +852,10 @@ pub fn parse_inbound_rule(output: &str, name: &str, port: &str) -> InboundRuleSt
                 state.network_domain = true;
             }
         }
-        if value.contains(port) && !state.exists {
-            state.exists = true;
-        }
     }
-    // A rule that is present prints its name; a missing one prints an error and no profile.
+    // Presence is proven by the flags netsh prints for a real rule ("Enabled: Yes", profiles);
+    // the error text for a missing rule also contains the rule name and port, so the port must
+    // never be used as evidence.
     if state.network_private || state.network_public || state.network_domain {
         state.exists = true;
     }
