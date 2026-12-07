@@ -51,14 +51,18 @@ pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -
         r#"FindProxyForURL = (function (inner) {
     return function (url, host) {
         var h = String(host).toLowerCase();
+        // User rules win over the generic policy in both directions.
         if (bridgeListed(h, BRIDGE_USER_EXCLUDES)) return "DIRECT";
-        if (bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY "#,
-    );
-    script.push_str(&host);
-    script.push_str(":");
-    script.push_str(&proxy_port.to_string());
-    script.push_str(
-        "; DIRECT\";\n        return inner(url, host);\n    };\n})(FindProxyForURL);\n",
+        if (bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY {proxy}";
+        var answer = inner(url, host);
+        // A static "direct" bucket (domestic TLD, app store CDN) must not swallow a site the
+        // user explicitly added; this is the exact case where the PC worked and the phone did not.
+        if (answer === "DIRECT" && bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY {proxy}";
+        return answer;
+    };
+})(FindProxyForURL);
+"#
+        .replace("{proxy}", &format!("{host}:{proxy_port}; DIRECT")),
     );
     script
 }

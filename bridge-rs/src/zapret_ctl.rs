@@ -740,6 +740,65 @@ pub struct DiagnosticItem {
     pub detail: String,
 }
 
+/// Builds a ready-to-install Apple configuration profile pointing at the gateway PAC.
+///
+/// iOS and iPadOS have no "proxy auto-configuration" field in Settings: the PAC address can only be
+/// installed through a `.mobileconfig`. Without this the user adds the HTTPS proxy by hand, and
+/// whatever a PAC decides for the PC cannot apply to the phone - which looks exactly like "on the
+/// PC it works, on the iPhone it does not".
+pub fn apple_auto_proxy_profile(host: &str, port: u16) -> String {
+    let pac = format!("http://{host}:{port}/proxy.pac");
+    let escaped_host = host.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>ProxyAutoConfigEnable</key>
+            <integer>1</integer>
+            <key>ProxyAutoConfigURLString</key>
+            <string>{pac}</string>
+            <key>ProxyAutoDiscoveryEnable</key>
+            <integer>0</integer>
+            <key>PayloadDescription</key>
+            <string>Автонастройка прокси через шлюз {escaped_host}</string>
+            <key>PayloadDisplayName</key>
+            <string>Zapret LAN Bridge — автонастройка прокси</string>
+            <key>PayloadIdentifier</key>
+            <string>lan.zapret.bridge.proxy.pac</string>
+            <key>PayloadType</key>
+            <string>com.apple.proxy.http.global</string>
+            <key>PayloadUUID</key>
+            <string>6F1B0D2C-6A2E-4C7B-9A55-1B8B3C2D9E41</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+        </dict>
+    </array>
+    <key>PayloadDescription</key>
+    <string>Проводит трафик устройства через шлюз по тем же правилам, что и ПК.</string>
+    <key>PayloadDisplayName</key>
+    <string>Zapret LAN Bridge (PAC {pac})</string>
+    <key>PayloadIdentifier</key>
+    <string>lan.zapret.bridge.profile</string>
+    <key>PayloadOrganization</key>
+    <string>Zapret LAN Bridge</string>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>1E9C4A77-3B52-4C1D-8B2C-77A0F1C6D2B9</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
 /// Runs non-destructive system & conflict diagnostics inspired by Flowseal `service.bat` (up to `2.0.0`).
 pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
     let mut items = Vec::new();
@@ -900,7 +959,32 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         }
     }
 
-    // 8. Autostart: without it the bridge (and an enabled PC PAC) disappears after a reboot.
+    // 8. What a LAN device actually gets: the PAC must be reachable and the proxy must connect.
+    let lan_ip = crate::pac::get_local_ip();
+    let pac_url = format!("http://{lan_ip}:8080/proxy.pac");
+    let pac_ok = TcpStream::connect_timeout(
+        &format!("{lan_ip}:8080")
+            .parse()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([192, 168, 0, 1], 8080))),
+        Duration::from_millis(1200),
+    )
+    .is_ok();
+    items.push(DiagnosticItem {
+        id: "lan_pac".into(),
+        title: "PAC для телефона и телевизора".into(),
+        level: if pac_ok { "ok".into() } else { "error".into() },
+        detail: if pac_ok {
+            format!(
+                "Шлюз отвечает на LAN-адресе. Ссылка для iPhone — {pac_url}; для iOS её нужно ставить профилем, а не вводить в настройках: у iPhone нет поля автонастройки прокси."
+            )
+        } else {
+            format!(
+                "Порт 8080 не отвечает на {lan_ip}. Проверьте правило брандмауэра для частной сети: без него телефон не получит PAC и не сможет ходить через шлюз."
+            )
+        },
+    });
+
+    // 9. Autostart: without it the bridge (and an enabled PC PAC) disappears after a reboot.
     let autostart = menu::is_startup_enabled();
     items.push(DiagnosticItem {
         id: "autostart".into(),
@@ -1003,6 +1087,105 @@ fn probe_tcp_ip(name: &str, ip_s: &str, port: u16) -> ProbeTargetResult {
             status: format!("Timeout / {e}"),
             latency_ms: started.elapsed().as_millis() as u64,
         },
+    }
+}
+
+#[cfg(test)]
+mod apple_profile_tests {
+    use super::*;
+
+    #[test]
+    fn profile_installs_the_gateway_pac() {
+        // iOS has no PAC field in Settings, so the only way to apply the same rules as the PC is a
+        // profile. It must point at the PAC with the LAN address, not 127.0.0.1.
+        let profile = apple_auto_proxy_profile("192.168.1.50", 8080);
+        assert!(profile.contains("<string>com.apple.proxy.http.global</string>"));
+        assert!(profile.contains("<string>http://192.168.1.50:8080/proxy.pac</string>"));
+        assert!(profile.contains("<key>ProxyAutoConfigEnable</key>"));
+        assert!(!profile.contains("127.0.0.1"));
+        // Balanced structure, otherwise iOS silently refuses the profile.
+        assert_eq!(profile.matches("<dict>").count(), profile.matches("</dict>").count());
+        assert_eq!(profile.matches("<array>").count(), profile.matches("</array>").count());
+    }
+}
+
+/// Probes one host the way a LAN device reaches it: through the gateway's HTTP proxy.
+///
+/// The diagnostics run on the gateway itself, where every request works even if the phone is on a
+/// direct connection, so a separate proxy path has to be exercised explicitly - this is what tells
+/// "the site is broken" apart from "the phone is not using the gateway for this host".
+pub fn probe_through_proxy(
+    name: &str,
+    host: &str,
+    proxy_host: &str,
+    proxy_port: u16,
+) -> ProbeTargetResult {
+    let started = Instant::now();
+    let target = format!("{host}:443");
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let connect = TcpStream::connect_timeout(
+        &format!("{proxy_host}:{proxy_port}")
+            .parse()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], proxy_port))),
+        Duration::from_millis(2500),
+    );
+    let mut stream = match connect {
+        Ok(stream) => stream,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("Шлюз недоступен: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(6000)));
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: format!("CONNECT не отправлен: {e}"),
+            latency_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+    let mut buf = [0u8; 512];
+    let n = match stream.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("Нет ответа от шлюза: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let first_line = head.lines().next().unwrap_or("").trim().to_string();
+    if first_line.contains(" 200") {
+        ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: true,
+            status: "CONNECT 200 — шлюз соединяется".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
+    } else {
+        ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: if first_line.is_empty() {
+                "Пустой ответ шлюза".into()
+            } else {
+                first_line
+            },
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
     }
 }
 

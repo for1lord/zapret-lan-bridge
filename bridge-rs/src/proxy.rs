@@ -1015,6 +1015,8 @@ fn is_autoconfig_path(path: &str) -> bool {
             | "/nullsproxy.mobileconfig"
             | "/yandexdns.mobileconfig"
             | "/dns.mobileconfig"
+            | "/iphone.mobileconfig"
+            | "/apple.mobileconfig"
     )
 }
 

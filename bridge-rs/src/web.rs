@@ -429,6 +429,9 @@ pub fn create_web_router_with_router(
         .route("/nullsproxy.mobileconfig", get(mobileconfig_nulls_handler))
         .route("/yandexdns.mobileconfig", get(mobileconfig_yandex_handler))
         .route("/dns.mobileconfig", get(mobileconfig_yandex_handler))
+        // iOS has no PAC field in Settings; this profile installs the same PAC the PC uses.
+        .route("/iphone.mobileconfig", get(mobileconfig_iphone_handler))
+        .route("/apple.mobileconfig", get(mobileconfig_iphone_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/stats/", get(stats_handler))
         .route("/stats", get(stats_handler))
@@ -558,6 +561,33 @@ async fn mobileconfig_supercell_handler(
         "Supercell_Gaming_COMSS.mobileconfig",
     )
     .await
+}
+
+async fn mobileconfig_iphone_handler(
+    State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Response {
+    let host_header = headers.get("host").and_then(|v| v.to_str().ok());
+    let (host, port) = pac::resolve_proxy_target(
+        host_header,
+        None,
+        &state.config.default_ip,
+        state.config.proxy_port,
+    );
+    let profile = crate::zapret_ctl::apple_auto_proxy_profile(&host, port);
+    let cl = profile.len().to_string();
+    (
+        [
+            ("Content-Type", "application/x-apple-aspen-config"),
+            (
+                "Content-Disposition",
+                "attachment; filename=\"zapret-lan-bridge.mobileconfig\"",
+            ),
+            ("Content-Length", cl.as_str()),
+        ],
+        profile,
+    )
+        .into_response()
 }
 
 async fn mobileconfig_nulls_handler(
