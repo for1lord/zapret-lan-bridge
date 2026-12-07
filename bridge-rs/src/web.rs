@@ -1191,7 +1191,8 @@ async fn rules_add_handler(
             ok: true,
             domain,
             mode: mode_label,
-            message: "Правило сохранено и применено".to_string(),
+            message: "Правило сохранено и применено. Поддомены этого сайта и адреса, на которые                       они ведут (превью, плеер, CDN), теперь тоже идут через шлюз — перезагрузите                       страницу с очисткой кэша (Ctrl+F5)."
+                .to_string(),
         })
         .into_response(),
         Err(msg) => (

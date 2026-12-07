@@ -537,6 +537,10 @@ pub async fn handle_http_connect(
     let remote_conn = connect_upstream(&host, port, allow_local).await;
     let (remote, remote_ip, confirm_cache) = match remote_conn {
         Some(conn) => {
+            if should_route {
+                // The same site is often fetched by CDN address afterwards, without a hostname.
+                crate::router::remember_proxy_ip(conn.ip);
+            }
             if crate::logger::verbose_logging_enabled() {
                 println!(
                     "[Proxy] CONNECT {target} -> connected to upstream {}:{}",
@@ -645,7 +649,12 @@ pub async fn handle_plain_http(
 
     let remote_conn = connect_upstream(&host, port, allow_local).await;
     let (mut remote, remote_ip, confirm_cache) = match remote_conn {
-        Some(conn) => (conn.stream, conn.ip, conn.confirm_cache),
+        Some(conn) => {
+            if should_route {
+                crate::router::remember_proxy_ip(conn.ip);
+            }
+            (conn.stream, conn.ip, conn.confirm_cache)
+        }
         None => {
             metrics.inc_errors();
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;

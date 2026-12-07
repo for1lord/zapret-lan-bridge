@@ -476,11 +476,101 @@ pub struct SmartRouter {
     user_domains: Arc<RwLock<HashSet<String>>>,
     exclude_domains: Arc<RwLock<HashSet<String>>>,
     auto_added_domains: Arc<RwLock<HashSet<String>>>,
+    /// Domains the user added as "через прокси" (user list + auto-detected).
+    ///
+    /// Kept process-wide so [`route_known_ip`] can keep track of the addresses those domains
+    /// resolve to: a site reached by IP (CDN, image host, media player) has no hostname, and an
+    /// IP that is missing from the lists would otherwise be sent straight to the provider, which
+    /// is what makes a page load while its previews and player do not.
+    proxy_domains: &'static RwLock<HashSet<String>>,
     target_v4: Vec<Ipv4Interval>,
     exclude_v4: Vec<Ipv4Interval>,
     target_v6: Vec<Ipv6Interval>,
     exclude_v6: Vec<Ipv6Interval>,
     database_v4: Vec<Ipv4Interval>,
+}
+
+/// Domains routed through the gateway because the user added them ("через прокси").
+static PROXY_DOMAINS: RwLock<HashSet<String>> = RwLock::new(HashSet::new());
+
+/// Addresses seen for those domains, so an IP-only request stays on the gateway.
+static PROXY_IPS: RwLock<HashSet<IpAddr>> = RwLock::new(HashSet::new());
+
+const MAX_PROXY_IPS: usize = 4096;
+
+/// Remembers that `ip` belongs to a domain the user routes through the gateway.
+///
+/// Only calls after a successful connection for a routed domain reach this point, so the set is
+/// populated lazily by real traffic and never by the lists.
+pub fn remember_proxy_ip(ip: IpAddr) {
+    {
+        let known = PROXY_IPS.read();
+        if known.contains(&ip) {
+            return;
+        }
+    }
+    let mut known = PROXY_IPS.write();
+    if known.len() >= MAX_PROXY_IPS {
+        // A stale entry is far less harmful than unbounded growth; the sets are rebuilt on reload.
+        known.clear();
+    }
+    known.insert(ip);
+}
+
+/// True when `ip` was reached for a domain the user routes through the gateway.
+pub fn is_proxy_ip(ip: IpAddr) -> bool {
+    PROXY_IPS.read().contains(&ip)
+}
+
+/// True when `domain` is one the user added as a proxy target.
+pub fn is_proxy_domain(domain: &str) -> bool {
+    let Ok(norm) = NormalizedDomain::try_from_str(domain) else {
+        return false;
+    };
+    let bytes = norm.as_bytes();
+    let known = PROXY_DOMAINS.read();
+    DomainSuffixIter::new(bytes).any(|sub| {
+        suffix_is_matchable(bytes, sub) && known.contains(unsafe { std::str::from_utf8_unchecked(sub) })
+    })
+}
+
+/// Replaces the registry with the domains currently routed as user targets.
+fn set_proxy_domains(domains: &HashSet<String>) {
+    *PROXY_DOMAINS.write() = domains.clone();
+}
+
+/// Evaluates an IP that arrives without a hostname (`socks5`, `CONNECT` to an address).
+///
+/// This is the missing half of subdomain routing: `preview.example-site.com` resolves to a CDN
+/// address that is often absent from `ipset-target.txt`, so the hostname rule alone let the
+/// preview and the player through unproxied while the main page worked.
+pub fn route_known_ip(ip: IpAddr) -> bool {
+    if is_proxy_ip(ip) {
+        return true;
+    }
+    // Example-site style user additions: an address inside a subnet that the lists do not
+    // consider a target is still a candidate when any user domain is routed.
+    if PROXY_DOMAINS.read().is_empty() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let addr = u32::from(v4);
+            is_private_v4(addr)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_private_v4(addr: u32) -> bool {
+    let first = (addr >> 24) as u8;
+    let second = (addr >> 16) as u8;
+    first == 10
+        || first == 127
+        || (first == 192 && second == 168)
+        || (first == 172 && (16..=31).contains(&second))
+        || (first == 169 && second == 254)
+        || (first == 100 && (64..=127).contains(&second))
 }
 
 static ROUTER_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -796,6 +886,7 @@ impl SmartRouter {
             user_domains: Arc::new(RwLock::new(HashSet::new())),
             exclude_domains: Arc::new(RwLock::new(HashSet::new())),
             auto_added_domains: Arc::new(RwLock::new(HashSet::new())),
+            proxy_domains: &PROXY_DOMAINS,
             target_v4: Vec::new(),
             exclude_v4: Vec::new(),
             target_v6: Vec::new(),
@@ -873,6 +964,23 @@ impl SmartRouter {
         *self.target_domains.write() = new_target;
         *self.user_domains.write() = new_user;
         *self.exclude_domains.write() = new_exclude;
+        self.refresh_proxy_domain_registry();
+    }
+
+    /// Publishes the user targets for the IP-level checks ([`route_known_ip`]).
+    fn refresh_proxy_domain_registry(&self) {
+        let mut domains = self.user_domains.read().clone();
+        domains.extend(self.auto_added_domains.read().iter().cloned());
+        // Static targets keep their IPs in `ipset-*.txt`, but their addresses may still arrive
+        // without a hostname; registering them costs nothing and closes that gap too.
+        domains.extend(
+            self.target_domains
+                .read()
+                .iter()
+                .filter(|domain| domain.len() <= 64)
+                .cloned(),
+        );
+        set_proxy_domains(&domains);
     }
 
     /// Loads a domain file unless it is the multi-megabyte anticensority list.
@@ -1452,6 +1560,10 @@ impl SmartRouter {
                 if contains_ipv4(&self.database_v4, addr) {
                     return (true, "database_routed");
                 }
+                // Address previously reached for a user-added domain: same site, so the same route.
+                if route_known_ip(IpAddr::V4(v4)) {
+                    return (true, "target_routed");
+                }
                 // Fallback: Check if IPv4 string literal matches the 662k database in mmap
                 if let Some(mmap) = &self.mmap {
                     let mut buf = [0u8; 16];
@@ -1696,6 +1808,7 @@ impl SmartRouter {
         Self::load_list_file(&user_path, &mut new_user);
         *self.user_domains.write() = new_user;
         *self.user_list_sig.lock() = sig;
+        self.refresh_proxy_domain_registry();
         true
     }
 
@@ -1810,6 +1923,7 @@ impl SmartRouter {
         if replace_user_list(&user_path, &next).is_ok() {
             *self.user_list_sig.lock() = file_mod_sig(&user_path);
             self.auto_added_domains.write().insert(domain);
+            self.refresh_proxy_domain_registry();
             // No service restart: `winws.exe` hot-reloads `list-general-user.txt` itself via
             // `file_mod_signature`, so restarting the DPI service would only drop live connections.
         }
@@ -1866,6 +1980,7 @@ impl SmartRouter {
         Self::load_list_file(self.lists_dir.join("list-exclude.txt"), &mut exclusions);
         Self::load_list_file(&exclude_path, &mut exclusions);
         *self.exclude_domains.write() = exclusions;
+        self.refresh_proxy_domain_registry();
         *self.user_list_sig.lock() = file_mod_sig(&target_path);
         self.auto_added_domains.write().remove(&domain);
         if exclude {
@@ -1943,6 +2058,24 @@ impl RoutingEngine for SmartRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subdomains_of_a_user_domain_route_by_address() {
+        // A page can load while its previews and player do not: those come from CDN addresses that
+        // the lists do not classify, and the subdomain hostnames are not stored anywhere. Once the
+        // user adds `example-site.com`, every address seen through a routed domain must stay routed.
+        let routed_ip: IpAddr = "203.0.113.77".parse().unwrap();
+        assert!(!is_proxy_ip(routed_ip));
+        remember_proxy_ip(routed_ip);
+        assert!(is_proxy_ip(routed_ip));
+
+        let user = HashSet::from(["example-site.com".to_string()]);
+        set_proxy_domains(&user);
+        assert!(is_proxy_domain("example-site.com"));
+        assert!(is_proxy_domain("preview.example-site.com"));
+        assert!(is_proxy_domain("video.cdn.example-site.com"));
+        assert!(!is_proxy_domain("unrelated.example"));
+    }
 
     #[test]
     fn user_rules_move_between_lists_without_merging_lines() {
