@@ -540,32 +540,9 @@ fn set_proxy_domains(domains: &HashSet<String>) {
 /// address that is often absent from `ipset-target.txt`, so the hostname rule alone let the
 /// preview and the player through unproxied while the main page worked.
 pub fn route_known_ip(ip: IpAddr) -> bool {
-    if is_proxy_ip(ip) {
-        return true;
-    }
-    // Example-site style user additions: an address inside a subnet that the lists do not
-    // consider a target is still a candidate when any user domain is routed.
-    if PROXY_DOMAINS.read().is_empty() {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            let addr = u32::from(v4);
-            is_private_v4(addr)
-        }
-        IpAddr::V6(_) => false,
-    }
-}
-
-fn is_private_v4(addr: u32) -> bool {
-    let first = (addr >> 24) as u8;
-    let second = (addr >> 16) as u8;
-    first == 10
-        || first == 127
-        || (first == 192 && second == 168)
-        || (first == 172 && (16..=31).contains(&second))
-        || (first == 169 && second == 254)
-        || (first == 100 && (64..=127).contains(&second))
+    // Deliberately only the remembered addresses: routing every unknown address once a user rule
+    // exists would push unrelated traffic through the gateway and break direct access.
+    is_proxy_ip(ip)
 }
 
 static ROUTER_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
