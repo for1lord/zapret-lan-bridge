@@ -1389,7 +1389,8 @@ mod apple_profile_tests {
         // with "profile can only be installed on a managed device", so it must never appear here.
         assert!(!profile.contains("com.apple.proxy.http.global"));
         assert!(profile.contains("<string>com.apple.wifi.managed</string>"));
-        assert!(profile.contains("<string>http://192.168.3.2:8080/proxy.pac</string>"));
+        // A proxy belongs to a network, so without an SSID the profile only documents itself.
+        assert!(!profile.contains("<key>ProxyPACURL</key>"));
         // Balanced structure, otherwise iOS silently refuses the profile.
         assert_eq!(profile.matches("<dict>").count(), profile.matches("</dict>").count());
         assert_eq!(profile.matches("<array>").count(), profile.matches("</array>").count());

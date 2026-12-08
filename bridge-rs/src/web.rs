@@ -1893,6 +1893,7 @@ mod tests {
         let profile = String::from_utf8(body.to_vec()).unwrap();
         assert!(profile.contains("<string>Home Net</string>"));
         assert!(profile.contains("<string>pa ss</string>"));
+        assert!(profile.contains("<key>ProxyPACURL</key>"));
         assert!(profile.contains("http://192.168.1.150:8080/proxy.pac"));
         // Never the supervised-only payload: it fails to install on a personal iPhone.
         assert!(!profile.contains("com.apple.proxy.http.global"));
