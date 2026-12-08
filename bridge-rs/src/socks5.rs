@@ -308,6 +308,7 @@ pub async fn handle_socks5_stream(
 ) -> io::Result<()> {
     let _conn_guard = metrics.connection_guard();
     tune_socket(&stream);
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip());
     let peer_ok = stream
         .peer_addr()
         .map(access::peer_allowed)

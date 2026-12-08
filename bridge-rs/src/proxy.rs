@@ -572,6 +572,7 @@ pub async fn handle_http_connect(
     tune_socket(&remote);
 
     // Send 200 Connection Established handshake response
+    let client_ip = client.peer_addr().ok().map(|addr| addr.ip());
     if let Err(e) = client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
@@ -602,7 +603,7 @@ pub async fn handle_http_connect(
         split_tls,
         auto_fail,
         metrics,
-        client.peer_addr().ok().map(|addr| addr.ip()),
+        client_ip,
     )
     .await
 }
@@ -819,7 +820,7 @@ pub(crate) async fn relay_bidirectional_with_split(
     split_tls: bool,
     auto_fail_router: Option<Arc<SmartRouter>>,
     metrics: Arc<ProxyMetrics>,
-    /// Client address, needed only to attribute the result in the per-device panel list.
+    // Client address, needed only to attribute the result in the per-device panel list.
     peer: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     let mut pre_sent_up = 0u64;
@@ -1387,6 +1388,7 @@ mod tests {
                     false,
                     Some(r),
                     m,
+                    None,
                 )
                 .await;
             });
