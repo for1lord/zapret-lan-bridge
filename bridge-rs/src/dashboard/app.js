@@ -138,6 +138,23 @@
       byId("stat-down").textContent = bytes(stats.bytes_remote_to_client);
       byId("stat-up").textContent = bytes(stats.bytes_client_to_remote);
       byId("stat-uptime").textContent = uptime(stats.uptime_seconds);
+      const peerList = byId("peer-requests");
+      if (peerList) {
+        const peers = Array.isArray(stats.peers) ? stats.peers : [];
+        peerList.replaceChildren();
+        if (!peers.length) {
+          const item = document.createElement("li");
+          item.textContent = "Пока нет запросов через шлюз";
+          peerList.append(item);
+        }
+        for (const peer of peers.slice(0, 12)) {
+          const item = document.createElement("li");
+          item.textContent =
+            peer.host + " · " + peer.client + " · " + peer.count + "× · " +
+            (peer.routed ? "через прокси" : "напрямую") + " · " + peer.last_seen_secs + " с назад";
+          peerList.append(item);
+        }
+      }
       byId("update-version").textContent = update_version || "";
       byId("update-banner").hidden = !update_version;
       live.textContent = "Панель на связи";

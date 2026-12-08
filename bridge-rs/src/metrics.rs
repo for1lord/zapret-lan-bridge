@@ -1,5 +1,96 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// One entry of "what did a LAN device ask the gateway for".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerActivity {
+    pub client: String,
+    pub host: String,
+    pub count: u64,
+    pub routed: bool,
+    pub last_seen_secs: u64,
+}
+
+const PEER_LOG_CAPACITY: usize = 512;
+const PEER_LOG_TTL: Duration = Duration::from_secs(900);
+
+struct PeerEntry {
+    client: String,
+    host: String,
+    count: u64,
+    routed: bool,
+    last_seen: Instant,
+}
+
+/// Bounded, self-expiring log of requests per `(client, host)`.
+///
+/// Needed because "the panel opens but that site does not" cannot be answered from the gateway
+/// alone: the question is whether the phone's request for that host ever arrives, and whether it
+/// was routed. The PC works either way, so its traffic proves nothing.
+#[derive(Default)]
+pub struct PeerLog {
+    entries: Mutex<HashMap<(String, String), PeerEntry>>,
+}
+
+impl PeerLog {
+    pub fn record(&self, client: IpAddr, host: &str, routed: bool) {
+        let host = host.trim().to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 {
+            return;
+        }
+        let key = (client.to_string(), host.clone());
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if entries.len() >= PEER_LOG_CAPACITY && !entries.contains_key(&key) {
+            entries.retain(|_, entry| now.duration_since(entry.last_seen) < PEER_LOG_TTL);
+            if entries.len() >= PEER_LOG_CAPACITY {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_seen)
+                    .map(|(key, _)| key.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        let entry = entries.entry(key).or_insert_with(|| PeerEntry {
+            client: client.to_string(),
+            host: host.clone(),
+            count: 0,
+            routed,
+            last_seen: now,
+        });
+        entry.count += 1;
+        entry.routed = routed;
+        entry.last_seen = now;
+    }
+
+    /// Most recent activity first, expired entries dropped.
+    pub fn snapshot(&self) -> Vec<PeerActivity> {
+        let Ok(mut entries) = self.entries.lock() else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        entries.retain(|_, entry| now.duration_since(entry.last_seen) < PEER_LOG_TTL);
+        let mut list: Vec<PeerActivity> = entries
+            .values()
+            .map(|entry| PeerActivity {
+                client: entry.client.clone(),
+                host: entry.host.clone(),
+                count: entry.count,
+                routed: entry.routed,
+                last_seen_secs: now.duration_since(entry.last_seen).as_secs(),
+            })
+            .collect();
+        list.sort_by_key(|activity| activity.last_seen_secs);
+        list
+    }
+}
 
 /// Lock-free proxy performance and connection metrics.
 pub struct ProxyMetrics {
@@ -8,6 +99,8 @@ pub struct ProxyMetrics {
     pub bytes_client_to_remote: AtomicU64,
     pub bytes_remote_to_client: AtomicU64,
     pub errors_count: AtomicU64,
+    /// Per-device request log, see [`PeerLog`].
+    pub peers: PeerLog,
 }
 
 impl Default for ProxyMetrics {
@@ -25,6 +118,7 @@ impl ProxyMetrics {
             bytes_client_to_remote: AtomicU64::new(0),
             bytes_remote_to_client: AtomicU64::new(0),
             errors_count: AtomicU64::new(0),
+            peers: PeerLog::default(),
         }
     }
 
@@ -174,5 +268,46 @@ mod tests {
         assert_eq!(deserialized.bytes_client_to_remote, 500);
         assert_eq!(deserialized.bytes_remote_to_client, 1500);
         assert_eq!(deserialized.errors_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod peer_log_tests {
+    use super::*;
+
+    #[test]
+    fn records_per_client_and_host_without_growing_without_bound() {
+        let log = PeerLog::default();
+        let phone: IpAddr = "192.168.3.7".parse().unwrap();
+        let pc: IpAddr = "127.0.0.1".parse().unwrap();
+        log.record(phone, "Example-Site.COM", false);
+        log.record(phone, "example-site.com", true);
+        log.record(pc, "example-site.com", true);
+
+        let snapshot = log.snapshot();
+        let phone_entry = snapshot
+            .iter()
+            .find(|entry| entry.client == "192.168.3.7")
+            .expect("phone request recorded");
+        // Same host case-insensitively, and routing follows the latest decision.
+        assert_eq!(phone_entry.host, "example-site.com");
+        assert_eq!(phone_entry.count, 2);
+        assert!(phone_entry.routed);
+        assert_eq!(snapshot.len(), 2);
+
+        // Empty and absurdly long hosts are dropped instead of poisoning the UI.
+        log.record(phone, "", true);
+        log.record(phone, &"a".repeat(300), true);
+        assert_eq!(log.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn capacity_is_enforced() {
+        let log = PeerLog::default();
+        let phone: IpAddr = "192.168.3.7".parse().unwrap();
+        for i in 0..(PEER_LOG_CAPACITY + 50) {
+            log.record(phone, &format!("host{i}.example"), true);
+        }
+        assert!(log.snapshot().len() <= PEER_LOG_CAPACITY);
     }
 }

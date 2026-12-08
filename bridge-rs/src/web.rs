@@ -375,6 +375,8 @@ pub struct StatsResponse {
     pub bytes_remote_to_client: u64,
     pub errors_count: u64,
     pub uptime_seconds: u64,
+    /// Recent requests per LAN device, newest first (see `PeerLog`).
+    pub peers: Vec<crate::metrics::PeerActivity>,
 }
 
 /// Creates the Axum router for local requests (without mutable domain rules API).
@@ -628,6 +630,7 @@ async fn stats_handler(State(state): State<Arc<WebState>>) -> Json<StatsResponse
         bytes_remote_to_client: snap.bytes_remote_to_client,
         errors_count: snap.errors_count,
         uptime_seconds: uptime,
+        peers: state.metrics.peers.snapshot(),
     })
 }
 

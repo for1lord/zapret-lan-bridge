@@ -518,6 +518,11 @@ pub async fn handle_http_connect(
     if should_route {
         router.observe_domain(&host, reason);
     }
+    // Recorded for every request, verbose or not: "the panel opens but this site does not" is
+    // answered by whether the phone's request for that host ever reached the gateway.
+    if let Ok(peer) = client.peer_addr() {
+        metrics.peers.record(peer.ip(), &host, should_route);
+    }
     let allow_local = client
         .peer_addr()
         .map(|addr| addr.ip().is_loopback())
@@ -634,6 +639,9 @@ pub async fn handle_plain_http(
     let (should_route, reason) = router.should_route(&host);
     if should_route {
         router.observe_domain(&host, reason);
+    }
+    if let Ok(peer) = client.peer_addr() {
+        metrics.peers.record(peer.ip(), &host, should_route);
     }
     let allow_local = client
         .peer_addr()
