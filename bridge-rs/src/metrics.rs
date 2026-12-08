@@ -18,6 +18,10 @@ pub struct PeerActivity {
     pub bytes_down: u64,
     /// Connections still open right now.
     pub active: u64,
+    /// How the gateway answered the client's proxy request: `tunnel` (CONNECT 200), `plain`, or the
+    /// error it sent back instead (`blocked`, `unreachable`, `bad_request`). A client that reports a
+    /// TLS error while this says `blocked`/`unreachable` is telling the truth about what reached it.
+    pub reply: String,
     pub last_seen_secs: u64,
 }
 
@@ -32,6 +36,7 @@ struct PeerEntry {
     bytes_up: u64,
     bytes_down: u64,
     active: u64,
+    reply: String,
     last_seen: Instant,
 }
 
@@ -92,12 +97,31 @@ impl PeerLog {
             bytes_up: 0,
             bytes_down: 0,
             active: 0,
+            reply: String::new(),
             last_seen: now,
         });
         entry.count += 1;
         entry.routed = routed;
         entry.active += 1;
         entry.last_seen = now;
+    }
+
+    /// Notes how the gateway answered this client, so a client-side error can be matched against the
+    /// actual proxy reply ("connection is not private" while the gateway sent `403 blocked` is not a
+    /// TLS problem at all).
+    pub fn record_reply(&self, client: IpAddr, host: &str, reply: &str) {
+        if !domain_tracking_enabled() {
+            return;
+        }
+        let host = host.trim().to_ascii_lowercase();
+        let key = (client.to_string(), host);
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.reply = reply.to_string();
+            entry.last_seen = Instant::now();
+        }
     }
 
     /// Records the outcome of one finished request, so "routed" can be checked against "answered".
@@ -134,6 +158,7 @@ impl PeerLog {
                 bytes_up: entry.bytes_up,
                 bytes_down: entry.bytes_down,
                 active: entry.active,
+                reply: entry.reply.clone(),
                 last_seen_secs: now.duration_since(entry.last_seen).as_secs(),
             })
             .collect();
@@ -386,6 +411,14 @@ mod tracking_switch_tests {
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].bytes_up, 100);
         assert_eq!(snapshot[0].bytes_down, 200);
+        // An existing entry keeps the last answer the gateway gave for it.
+        log.record_reply("192.168.3.7".parse().unwrap(), "example.com", "tunnel");
+        assert_eq!(log.snapshot()[0].reply, "tunnel");
+        log.record_reply("192.168.3.7".parse().unwrap(), "example.com", "blocked");
+        assert_eq!(log.snapshot()[0].reply, "blocked");
+        // A reply for an unknown host invents nothing.
+        log.record_reply("192.168.3.7".parse().unwrap(), "nope.example", "tunnel");
+        assert_eq!(log.snapshot().len(), 1);
         assert_eq!(snapshot[0].active, 0);
         set_domain_tracking(false);
     }

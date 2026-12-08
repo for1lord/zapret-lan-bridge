@@ -496,6 +496,9 @@ pub async fn handle_http_connect(
     let (host, port) = match parse_connect_target(target) {
         Some((h, p)) => (h, p),
         None => {
+            if let Ok(peer) = client.peer_addr() {
+                metrics.peers.record_reply(peer.ip(), target, "bad_request");
+            }
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             let _ = client.flush().await;
             metrics.inc_errors();
@@ -520,14 +523,18 @@ pub async fn handle_http_connect(
     }
     // Recorded for every request, verbose or not: "the panel opens but this site does not" is
     // answered by whether the phone's request for that host ever reached the gateway.
-    if let Ok(peer) = client.peer_addr() {
-        metrics.peers.record(peer.ip(), &host, should_route);
+    let client_peer = client.peer_addr().ok().map(|addr| addr.ip());
+    if let Some(peer) = client_peer {
+        metrics.peers.record(peer, &host, should_route);
     }
     let allow_local = client
         .peer_addr()
         .map(|addr| addr.ip().is_loopback())
         .unwrap_or(false);
     if let Some(blocked) = blocked_literal(&host, allow_local) {
+        if let Some(peer) = client_peer {
+            metrics.peers.record_reply(peer, &host, "blocked");
+        }
         if crate::logger::verbose_logging_enabled() {
             eprintln!("[Proxy] CONNECT {target} blocked: upstream is private/local");
         }
@@ -555,6 +562,11 @@ pub async fn handle_http_connect(
             (conn.stream, conn.ip, conn.confirm_cache)
         }
         None => {
+            if let Some(peer) = client_peer {
+                // The client is about to see a 502 instead of a tunnel; on iOS and Android that very
+                // often surfaces as a TLS error, so it must not look like a broken rule.
+                metrics.peers.record_reply(peer, &host, "unreachable");
+            }
             if crate::logger::verbose_logging_enabled() {
                 eprintln!("[Proxy] CONNECT {target} -> FAILED to connect upstream");
             }
@@ -572,7 +584,10 @@ pub async fn handle_http_connect(
     tune_socket(&remote);
 
     // Send 200 Connection Established handshake response
-    let client_ip = client.peer_addr().ok().map(|addr| addr.ip());
+    let client_ip = client_peer;
+    if let Some(peer) = client_peer {
+        metrics.peers.record_reply(peer, &host, "tunnel");
+    }
     if let Err(e) = client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
@@ -642,14 +657,18 @@ pub async fn handle_plain_http(
     if should_route {
         router.observe_domain(&host, reason);
     }
-    if let Ok(peer) = client.peer_addr() {
-        metrics.peers.record(peer.ip(), &host, should_route);
+    let client_peer = client.peer_addr().ok().map(|addr| addr.ip());
+    if let Some(peer) = client_peer {
+        metrics.peers.record(peer, &host, should_route);
     }
     let allow_local = client
         .peer_addr()
         .map(|addr| addr.ip().is_loopback())
         .unwrap_or(false);
     if let Some(blocked) = blocked_literal(&host, allow_local) {
+        if let Some(peer) = client_peer {
+            metrics.peers.record_reply(peer, &host, "blocked");
+        }
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -667,6 +686,9 @@ pub async fn handle_plain_http(
         }
         None => {
             metrics.inc_errors();
+            if let Some(peer) = client_peer {
+                metrics.peers.record_reply(peer, &host, "unreachable");
+            }
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
             let _ = client.flush().await;
             return Err(io::Error::new(
@@ -678,6 +700,9 @@ pub async fn handle_plain_http(
 
     tune_socket(&remote);
     let auto_fail = track_upstream_health(should_route, reason);
+    if let Some(peer) = client_peer {
+        metrics.peers.record_reply(peer, &host, "plain");
+    }
 
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();

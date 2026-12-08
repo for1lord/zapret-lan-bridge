@@ -88,6 +88,13 @@
   )
     choosePlatform("ios");
 
+  function size(bytes) {
+    const value = Number(bytes) || 0;
+    if (value < 1024) return value + " Б";
+    if (value < 1024 * 1024) return (value / 1024).toFixed(1) + " КБ";
+    return (value / (1024 * 1024)).toFixed(1) + " МБ";
+  }
+
   async function getJson(url, options) {
     const response = await fetch(url, { cache: "no-store", ...options });
     if (!response.ok && (!options || !options.method))
@@ -149,9 +156,21 @@
         }
         for (const peer of peers.slice(0, 12)) {
           const item = document.createElement("li");
+          const reply =
+            {
+              tunnel: "шлюз открыл туннель",
+              plain: "обычный HTTP",
+              blocked: "403: адрес заблокирован шлюзом",
+              unreachable: "502: шлюз не достучался до сайта",
+              bad_request: "400: некорректный запрос",
+            }[peer.reply] || peer.reply || "";
           item.textContent =
             peer.host + " · " + peer.client + " · " + peer.count + "× · " +
-            (peer.routed ? "через прокси" : "напрямую") + " · " + peer.last_seen_secs + " с назад";
+            (peer.routed ? "через прокси" : "напрямую") +
+            " · ушло " + size(peer.bytes_up) + ", вернулось " + size(peer.bytes_down) +
+            (peer.active ? " · активно " + peer.active : "") +
+            (reply ? " · " + reply : "") +
+            " · " + peer.last_seen_secs + " с назад";
           peerList.append(item);
         }
       }
