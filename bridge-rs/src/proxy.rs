@@ -743,6 +743,9 @@ pub(crate) fn should_split_tls(should_route: bool) -> bool {
     if !should_route {
         return false;
     }
+    // Splitting is legal TLS as long as both records are well formed (see
+    // `split_tls_client_hello`); it only buys anything when the PC has no local DPI to do the job,
+    // so the default follows the Zapret service state.
     match std::env::var("BRIDGE_TLS_SPLIT")
         .ok()
         .map(|v| v.trim().to_ascii_lowercase())
@@ -777,29 +780,44 @@ fn is_zapret_service_active_cached() -> bool {
     active
 }
 
-/// Splits a complete TLS ClientHello record (`0x16 0x03 ...`) into two valid TLS Handshake records.
+/// Splits a TLS ClientHello into two valid records so DPI sees two fragments.
+///
+/// The split point is inside the handshake *header* (the 4 bytes after the record header), never
+/// inside the ClientHello body: the second record starts with the message type and length, which
+/// is what a reassembling stack needs. An earlier version always cut after 2 bytes of the body and
+/// emitted a record that began mid-message - Chrome repaired it, but iOS/TV TLS stacks failed the
+/// handshake outright, which surfaced as `ERR_SSL_PROTOCOL_ERROR` on the phone only.
+///
+/// Returns `None` when there is nothing safe to split (not a ClientHello, or a record too short to
+/// place the cut inside the header), so the caller sends the original bytes unchanged.
 pub(crate) fn split_tls_client_hello(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    if buf.len() < 10 || buf[0] != 0x16 || buf[1] != 0x03 || buf[5] != 0x01 {
+    const RECORD_HEADER: usize = 5;
+    const HANDSHAKE_HEADER: usize = 4;
+    if buf.len() < RECORD_HEADER + HANDSHAKE_HEADER || buf[0] != 0x16 || buf[1] != 0x03 {
         return None;
     }
     let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if rec_len < 12 || 5 + rec_len > buf.len() {
+    if rec_len <= HANDSHAKE_HEADER || RECORD_HEADER + rec_len > buf.len() {
         return None;
     }
-    let payload = &buf[5..5 + rec_len];
-    let tail = &buf[5 + rec_len..];
-    let split_at = 2.min(payload.len() / 2);
-    if split_at == 0 || split_at >= payload.len() {
+    let payload = &buf[RECORD_HEADER..RECORD_HEADER + rec_len];
+    let tail = &buf[RECORD_HEADER + rec_len..];
+    if payload[0] != 0x01 {
+        // Only a ClientHello is split; other handshake messages are forwarded untouched.
+        return None;
+    }
+    let split_at = HANDSHAKE_HEADER;
+    if split_at >= payload.len() {
         return None;
     }
 
     let (p1, p2) = payload.split_at(split_at);
-    let mut rec1 = Vec::with_capacity(5 + p1.len());
+    let mut rec1 = Vec::with_capacity(RECORD_HEADER + p1.len());
     rec1.extend_from_slice(&[0x16, buf[1], buf[2]]);
     rec1.extend_from_slice(&(p1.len() as u16).to_be_bytes());
     rec1.extend_from_slice(p1);
 
-    let mut rec2 = Vec::with_capacity(5 + p2.len() + tail.len());
+    let mut rec2 = Vec::with_capacity(RECORD_HEADER + p2.len() + tail.len());
     rec2.extend_from_slice(&[0x16, buf[1], buf[2]]);
     rec2.extend_from_slice(&(p2.len() as u16).to_be_bytes());
     rec2.extend_from_slice(p2);
@@ -1292,18 +1310,38 @@ mod tests {
 
     #[test]
     fn test_split_tls_client_hello() {
+        // Record header (5) + handshake header (4) + body: the cut must land inside the handshake
+        // header so the second record starts with the message type and length.
         let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c];
         hello.extend_from_slice(&[0xAA; 12]);
         let (r1, r2) = split_tls_client_hello(&hello).expect("should split TLS ClientHello");
         assert_eq!(&r1[0..3], &[0x16, 0x03, 0x01]);
-        assert_eq!(u16::from_be_bytes([r1[3], r1[4]]), 2);
+        assert_eq!(u16::from_be_bytes([r1[3], r1[4]]), 4);
+        assert_eq!(&r1[5..], &[0x01, 0x00, 0x00, 0x0c]);
         assert_eq!(&r2[0..3], &[0x16, 0x03, 0x01]);
-        assert_eq!(u16::from_be_bytes([r2[3], r2[4]]), 14);
+        assert_eq!(u16::from_be_bytes([r2[3], r2[4]]), 12);
+        assert_eq!(&r2[5..], &[0xAA; 12]);
         let mut reassembled = Vec::new();
         reassembled.extend_from_slice(&r1[5..]);
         reassembled.extend_from_slice(&r2[5..]);
         assert_eq!(reassembled, &hello[5..]);
+    }
+
+    #[test]
+    fn split_tls_never_emits_a_record_starting_mid_message() {
+        // Regression: the second record used to start with a body byte, which Chrome tolerated but
+        // iOS rejected with ERR_SSL_PROTOCOL_ERROR.
+        let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c];
+        hello.extend_from_slice(&[0xBB; 12]);
+        let (_, r2) = split_tls_client_hello(&hello).unwrap();
+        assert_eq!(r2[5], 0x01, "second record must start with a handshake message type");
+        // Non-ClientHello and non-TLS payloads are forwarded untouched.
+        let mut server_hello = hello.clone();
+        server_hello[5] = 0x02;
+        assert!(split_tls_client_hello(&server_hello).is_none());
         assert!(split_tls_client_hello(b"GET / HTTP/1.1\r\n\r\n").is_none());
+        // Too short to place the cut inside the handshake header.
+        assert!(split_tls_client_hello(&[0x16, 0x03, 0x01, 0x00, 0x02, 0x01, 0x00]).is_none());
     }
 
     #[test]
