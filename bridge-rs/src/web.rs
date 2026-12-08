@@ -488,7 +488,12 @@ async fn pac_handler(State(state): State<Arc<WebState>>, req: Request) -> Respon
         state.config.proxy_port,
     );
 
-    let script = pac::generate_served_pac(&host, port, &state.config.base_dir);
+    let script = pac::generate_served_pac_with_auth(
+        &host,
+        port,
+        &state.config.base_dir,
+        Some(crate::access::BRIDGE_PROXY_TOKEN),
+    );
     let cl = script.len().to_string();
     (
         [
@@ -576,7 +581,11 @@ async fn mobileconfig_iphone_handler(
         &state.config.default_ip,
         state.config.proxy_port,
     );
-    let profile = crate::zapret_ctl::apple_auto_proxy_profile(&host, port);
+    let profile = crate::zapret_ctl::apple_auto_proxy_profile(
+        &host,
+        port,
+        Some(crate::access::BRIDGE_PROXY_TOKEN),
+    );
     let cl = profile.len().to_string();
     (
         [

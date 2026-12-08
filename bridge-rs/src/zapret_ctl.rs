@@ -903,9 +903,28 @@ pub fn inspect_inbound_rules() -> InboundRulesState {
 /// installed through a `.mobileconfig`. Without this the user adds the HTTPS proxy by hand, and
 /// whatever a PAC decides for the PC cannot apply to the phone - which looks exactly like "on the
 /// PC it works, on the iPhone it does not".
-pub fn apple_auto_proxy_profile(host: &str, port: u16) -> String {
+pub fn apple_auto_proxy_profile(host: &str, port: u16, auth_token: Option<&str>) -> String {
     let pac = format!("http://{host}:{port}/proxy.pac");
     let escaped_host = host.replace('&', "&amp;").replace('<', "&lt;");
+    // iOS runs every request to a string proxy (and every PAC fetch) through CFNetwork, which
+    // insists on path protection unless the profile carries credentials. Android does not, which is
+    // why the same gateway and the same Android setup work fine with only host+port. Without this
+    // pair the handshake with the proxy fails and Safari reports ERR_SSL_PROTOCOL_ERROR for exactly
+    // the sites that the PAC sends to the proxy (YouTube and friends), while direct sites still work.
+    let credentials = match auth_token {
+        Some(token) => format!(
+            r#"            <key>ProxyUserName</key>
+            <string>{user}</string>
+            <key>ProxyPassword</key>
+            <string>{password}</string>
+"#,
+            user = PROFILE_PROXY_USER,
+            password = token
+        ),
+        None => String::new(),
+    };
+    let (root_uuid, root_identifier, proxy_uuid, proxy_identifier) =
+        profile_identifiers(auth_token);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -920,16 +939,16 @@ pub fn apple_auto_proxy_profile(host: &str, port: u16) -> String {
             <string>{pac}</string>
             <key>ProxyAutoDiscoveryEnable</key>
             <integer>0</integer>
-            <key>PayloadDescription</key>
+{credentials}            <key>PayloadDescription</key>
             <string>Автонастройка прокси через шлюз {escaped_host}</string>
             <key>PayloadDisplayName</key>
             <string>Zapret LAN Bridge — автонастройка прокси</string>
             <key>PayloadIdentifier</key>
-            <string>lan.zapret.bridge.proxy.pac</string>
+            <string>{proxy_identifier}</string>
             <key>PayloadType</key>
             <string>com.apple.proxy.http.global</string>
             <key>PayloadUUID</key>
-            <string>6F1B0D2C-6A2E-4C7B-9A55-1B8B3C2D9E41</string>
+            <string>{proxy_uuid}</string>
             <key>PayloadVersion</key>
             <integer>1</integer>
         </dict>
@@ -939,7 +958,7 @@ pub fn apple_auto_proxy_profile(host: &str, port: u16) -> String {
     <key>PayloadDisplayName</key>
     <string>Zapret LAN Bridge (PAC {pac})</string>
     <key>PayloadIdentifier</key>
-    <string>lan.zapret.bridge.profile</string>
+    <string>{root_identifier}</string>
     <key>PayloadOrganization</key>
     <string>Zapret LAN Bridge</string>
     <key>PayloadRemovalDisallowed</key>
@@ -947,12 +966,46 @@ pub fn apple_auto_proxy_profile(host: &str, port: u16) -> String {
     <key>PayloadType</key>
     <string>Configuration</string>
     <key>PayloadUUID</key>
-    <string>1E9C4A77-3B52-4C1D-8B2C-77A0F1C6D2B9</string>
+    <string>{root_uuid}</string>
     <key>PayloadVersion</key>
     <integer>1</integer>
 </dict>
 </plist>
 "#
+    )
+}
+
+/// User name the profile presents to the gateway proxy (the password is the access token).
+pub const PROFILE_PROXY_USER: &str = crate::access::BRIDGE_PROXY_USER;
+
+/// Deterministic profile identifiers: iOS treats a re-install with the same identifier as an update
+/// of the existing profile rather than a second one, and a changed PAC URL needs a new identifier to
+/// replace the old profile instead of being ignored as "already installed".
+fn profile_identifiers(auth_token: Option<&str>) -> (String, String, String, String) {
+    let suffix = match auth_token {
+        Some(token) => {
+            let digest = Sha256::digest(format!("{PROFILE_PROXY_USER}:{token}").as_bytes());
+            hex::encode(&digest[..6])
+        }
+        None => "anon".to_string(),
+    };
+    let uuid = |seed: &str| -> String {
+        let digest = Sha256::digest(seed.as_bytes());
+        let hexed = hex::encode(&digest[..16]);
+        format!(
+            "{}-{}-{}-{}-{}",
+            &hexed[0..8],
+            &hexed[8..12],
+            &hexed[12..16],
+            &hexed[16..20],
+            &hexed[20..32]
+        )
+    };
+    (
+        uuid(&format!("root:{suffix}")),
+        format!("lan.zapret.bridge.profile.{suffix}"),
+        uuid(&format!("proxy:{suffix}")),
+        format!("lan.zapret.bridge.proxy.pac.{suffix}"),
     )
 }
 
@@ -1146,7 +1199,7 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         title: "Сеть, к которой подключён ПК".into(),
         level: "ok".into(),
         detail: format!(
-            "Локальный адрес: {lan_ip}. Телефон должен быть в той же сети (тот же Wi-Fi), тогда шлюз виден по адресу {pac_url}."
+            "Локальный адрес: {lan_ip}. Телефон должен быть в той же сети (тот же Wi-Fi), тогда шлюз виден по адресу {pac_url}. iPhone, в отличие от Android, не ходит через прокси без учётных данных: установите профиль /iphone.mobileconfig, иначе сайты, которые PAC направляет через шлюз, дают ошибку TLS."
         ),
     });
     items.push(DiagnosticItem {
@@ -1337,10 +1390,39 @@ mod apple_profile_tests {
     use super::*;
 
     #[test]
+    fn profile_carries_credentials_so_ios_uses_the_proxy() {
+        // iOS refuses a string proxy without credentials; Android does not care, and that is the
+        // whole difference between "works on Android" and ERR_SSL_PROTOCOL_ERROR on iOS.
+        let profile = apple_auto_proxy_profile(
+            "192.168.3.2",
+            8080,
+            Some(crate::access::BRIDGE_PROXY_TOKEN),
+        );
+        assert!(profile.contains("<key>ProxyUserName</key>"));
+        assert!(profile.contains("<string>bridge</string>"));
+        assert!(profile.contains(crate::access::BRIDGE_PROXY_TOKEN));
+        // A stable identity, so reinstalling updates the profile instead of adding a second one.
+        let again = apple_auto_proxy_profile(
+            "192.168.3.2",
+            8080,
+            Some(crate::access::BRIDGE_PROXY_TOKEN),
+        );
+        assert_eq!(profile, again);
+        let uuid_line = profile
+            .lines()
+            .skip_while(|line| !line.contains("PayloadUUID"))
+            .nth(1)
+            .unwrap()
+            .trim();
+        assert!(uuid_line.starts_with("<string>"), "{uuid_line}");
+        assert_eq!(uuid_line.matches('-').count(), 4);
+    }
+
+    #[test]
     fn profile_installs_the_gateway_pac() {
         // iOS has no PAC field in Settings, so the only way to apply the same rules as the PC is a
         // profile. It must point at the PAC with the LAN address, not 127.0.0.1.
-        let profile = apple_auto_proxy_profile("192.168.1.50", 8080);
+        let profile = apple_auto_proxy_profile("192.168.1.50", 8080, None);
         assert!(profile.contains("<string>com.apple.proxy.http.global</string>"));
         assert!(profile.contains("<string>http://192.168.1.50:8080/proxy.pac</string>"));
         assert!(profile.contains("<key>ProxyAutoConfigEnable</key>"));

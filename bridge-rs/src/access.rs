@@ -28,6 +28,15 @@ static SNAPSHOT: LazyLock<Mutex<Option<Snapshot>>> = LazyLock::new(|| Mutex::new
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 
+/// Fixed credentials advertised to LAN clients (PAC and the iOS profile).
+///
+/// iOS only opens a connection to a string proxy when the configuration carries credentials, and
+/// the PAC/profile are served to the local subnet only, so these are a compatibility aid, not access
+/// control. The value is stable so a re-installed profile is recognised as an update instead of a
+/// second, conflicting profile.
+pub const BRIDGE_PROXY_USER: &str = "bridge";
+pub const BRIDGE_PROXY_TOKEN: &str = "zapret-lan-bridge";
+
 fn snapshot() -> Snapshot {
     let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = guard
