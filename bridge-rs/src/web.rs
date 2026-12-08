@@ -1660,7 +1660,8 @@ mod tests {
 
         let body_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let script = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(script.contains("PROXY 192.168.1.150:8080; DIRECT"));
+        // Credentials are advertised so iOS, which refuses a bare string proxy, can use it too.
+        assert!(script.contains("PROXY bridge:zapret-lan-bridge@192.168.1.150:8080; DIRECT"));
     }
 
     #[tokio::test]
