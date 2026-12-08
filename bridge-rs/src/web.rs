@@ -1851,7 +1851,9 @@ mod tests {
             .starts_with("text/html"));
         let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let page = String::from_utf8(body.to_vec()).unwrap();
-        assert!(page.contains("/iphone.mobileconfig?download=1"));
+        // The form posts to the same endpoint with download=1 and the network name.
+        assert!(page.contains("action=\"http://192.168.1.150:8080/iphone.mobileconfig\""));
+        assert!(page.contains("name=\"download\" value=\"1\""));
         // The PAC address is the way that works on an unsupervised iPhone, so it must be on the page.
         assert!(page.contains("http://192.168.1.150:8080/proxy.pac"));
         // A Wi-Fi payload without a network name is rejected by iOS, so the page asks for it.
