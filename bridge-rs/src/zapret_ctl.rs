@@ -921,7 +921,7 @@ pub fn apple_wifi_proxy_profile(
     // `DomainName` is the only substitute and it does not describe a home network). `Any` matches
     // WPA/WPA2/WPA3 without pinning a cipher, and the password is only there so the profile can
     // join the network by itself.
-    let ssid = es_ssid(ssid);
+    let ssid = ssid_for_profile(wifi_ssid);
     let password_keys = if password.is_empty() {
         String::new()
     } else {
@@ -1028,11 +1028,11 @@ pub fn current_wifi_ssid() -> Option<String> {
 /// iOS rejects a Wi-Fi payload without `SSID_STR`, so a blank value would produce a file that fails
 /// during install. Callers must have a name; when they do not, the gateway's own Wi-Fi network is
 /// the best guess available on the machine that serves the profile.
-fn es_ssid(ssid: Option<&str>) -> String {
+fn ssid_for_profile(ssid: Option<&str>) -> String {
     let name = ssid.map(str::trim).filter(|value| !value.is_empty());
     let name = name
         .map(str::to_string)
-        .or_else(crate::zapret_ctl::current_wifi_ssid)
+        .or_else(current_wifi_ssid)
         .unwrap_or_else(|| "Wi-Fi".to_string());
     name.replace('&', "&amp;")
         .replace('<', "&lt;")
