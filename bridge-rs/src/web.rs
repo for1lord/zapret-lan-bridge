@@ -895,6 +895,8 @@ async fn zapret_config_post_handler(
 
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         settings.save(&base_dir)?;
+        // Applied immediately: the checkbox must take effect without restarting the bridge.
+        crate::metrics::set_domain_tracking(settings.domain_tracking_enabled);
         let lists_dir = base_dir.join("lists");
         if lists_dir.is_dir() {
             let _ = crate::zapret_ctl::prepare_runtime_lists(&base_dir, &lists_dir, &settings);

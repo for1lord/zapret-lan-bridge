@@ -81,6 +81,11 @@ pub struct ZapretSettings {
     pub youtube_ws_enabled: bool,
     pub google_narrow_mode: bool,
     pub hostlist_auto_enabled: bool,
+    /// Collect per-device request statistics shown in the panel ("Запросы устройств").
+    ///
+    /// Off by default: it costs a lock and a map update on every single proxied request, which is
+    /// wasted work on a gateway that only needs to forward bytes.
+    pub domain_tracking_enabled: bool,
 }
 
 impl Default for ZapretSettings {
@@ -94,6 +99,7 @@ impl Default for ZapretSettings {
             youtube_ws_enabled: false,
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
+            domain_tracking_enabled: false,
         }
     }
 }
@@ -1714,6 +1720,7 @@ mod tests {
             youtube_ws_enabled: false,
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
+            domain_tracking_enabled: false,
         };
         assert_eq!(
             s.effective_game_ports(),
@@ -1764,6 +1771,7 @@ mod tests {
             youtube_ws_enabled: true,
             google_narrow_mode: true,
             hostlist_auto_enabled: true,
+            domain_tracking_enabled: false,
         };
 
         let args =

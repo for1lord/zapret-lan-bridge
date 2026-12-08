@@ -360,6 +360,9 @@ pub async fn handle_socks5_stream(
 
     // 3. Routing Evaluation
     let (should_route, reason) = router.should_route(&host);
+    if let Some(peer) = peer_ip {
+        metrics.peers.record(peer, &host, should_route);
+    }
     if should_route {
         router.observe_domain(&host, reason);
     }
@@ -469,6 +472,7 @@ pub async fn handle_socks5_stream(
         split_tls,
         auto_fail,
         metrics,
+        peer_ip,
     )
     .await
 }

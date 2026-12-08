@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zapret_tv_bridge_rs::{logger, menu, metrics, proxy, router, socks5};
+use zapret_tv_bridge_rs::{logger, menu, metrics, proxy, router, socks5, zapret_ctl};
 
 /// Multi-threaded Tokio runtime configuration builder enforcing 4 worker threads
 /// for minimal memory footprint (7-12 MB) on Windows IOCP.
@@ -379,6 +379,8 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     // Automatically ensure Zapret service is started if installed (skip in isolated custom-addr tests)
     if std::env::var_os("BRIDGE_PROXY_ADDR").is_none() {
         menu::sync_zapret_service_for_base_dir(&base_dir);
+        // Per-request tracking is opt-in; honour the saved setting from the very first request.
+        metrics::set_domain_tracking(zapret_ctl::ZapretSettings::load(&base_dir).domain_tracking_enabled);
     }
 
     if !is_daemon {

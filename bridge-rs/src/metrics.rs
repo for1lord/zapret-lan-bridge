@@ -11,6 +11,13 @@ pub struct PeerActivity {
     pub host: String,
     pub count: u64,
     pub routed: bool,
+    /// Bytes the gateway sent upstream for this host.
+    pub bytes_up: u64,
+    /// Bytes that came back. Zero with non-zero `bytes_up` means the connection was opened but
+    /// nothing returned - a dropped/reset tunnel, not a broken rule.
+    pub bytes_down: u64,
+    /// Connections still open right now.
+    pub active: u64,
     pub last_seen_secs: u64,
 }
 
@@ -22,6 +29,9 @@ struct PeerEntry {
     host: String,
     count: u64,
     routed: bool,
+    bytes_up: u64,
+    bytes_down: u64,
+    active: u64,
     last_seen: Instant,
 }
 
@@ -35,8 +45,24 @@ pub struct PeerLog {
     entries: Mutex<HashMap<(String, String), PeerEntry>>,
 }
 
+/// Whether per-request bookkeeping is enabled, mirroring `ZapretSettings::domain_tracking_enabled`.
+static TRACKING_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether [`PeerLog`] accepts new records. Off by default: the gateway only needs to forward.
+pub fn set_domain_tracking(enabled: bool) {
+    TRACKING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// True when the panel's "Запросы устройств" list is being collected.
+pub fn domain_tracking_enabled() -> bool {
+    TRACKING_ENABLED.load(Ordering::Relaxed)
+}
+
 impl PeerLog {
     pub fn record(&self, client: IpAddr, host: &str, routed: bool) {
+        if !domain_tracking_enabled() {
+            return;
+        }
         let host = host.trim().to_ascii_lowercase();
         if host.is_empty() || host.len() > 253 {
             return;
@@ -63,11 +89,32 @@ impl PeerLog {
             host: host.clone(),
             count: 0,
             routed,
+            bytes_up: 0,
+            bytes_down: 0,
+            active: 0,
             last_seen: now,
         });
         entry.count += 1;
         entry.routed = routed;
+        entry.active += 1;
         entry.last_seen = now;
+    }
+
+    /// Records the outcome of one finished request, so "routed" can be checked against "answered".
+    pub fn record_finished(&self, client: IpAddr, host: &str, up: u64, down: u64) {
+        // Deliberately not gated on the flag: a connection started while tracking was on must still
+        // be counted out when it ends, otherwise `active` would stay stuck above zero.
+        let host = host.trim().to_ascii_lowercase();
+        let key = (client.to_string(), host);
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if let Some(entry) = entries.get_mut(&key) {
+            entry.bytes_up = entry.bytes_up.saturating_add(up);
+            entry.bytes_down = entry.bytes_down.saturating_add(down);
+            entry.active = entry.active.saturating_sub(1);
+            entry.last_seen = Instant::now();
+        }
     }
 
     /// Most recent activity first, expired entries dropped.
@@ -84,6 +131,9 @@ impl PeerLog {
                 host: entry.host.clone(),
                 count: entry.count,
                 routed: entry.routed,
+                bytes_up: entry.bytes_up,
+                bytes_down: entry.bytes_down,
+                active: entry.active,
                 last_seen_secs: now.duration_since(entry.last_seen).as_secs(),
             })
             .collect();
@@ -277,6 +327,7 @@ mod peer_log_tests {
 
     #[test]
     fn records_per_client_and_host_without_growing_without_bound() {
+        set_domain_tracking(true);
         let log = PeerLog::default();
         let phone: IpAddr = "192.168.3.7".parse().unwrap();
         let pc: IpAddr = "127.0.0.1".parse().unwrap();
@@ -303,11 +354,39 @@ mod peer_log_tests {
 
     #[test]
     fn capacity_is_enforced() {
+        set_domain_tracking(true);
         let log = PeerLog::default();
         let phone: IpAddr = "192.168.3.7".parse().unwrap();
         for i in 0..(PEER_LOG_CAPACITY + 50) {
             log.record(phone, &format!("host{i}.example"), true);
         }
         assert!(log.snapshot().len() <= PEER_LOG_CAPACITY);
+    }
+}
+
+#[cfg(test)]
+mod tracking_switch_tests {
+    use super::*;
+
+    #[test]
+    fn tracking_off_by_default_and_nothing_is_recorded() {
+        // The gateway must not pay a lock per request unless the user asked for the panel list.
+        set_domain_tracking(false);
+        assert!(!domain_tracking_enabled());
+        let log = PeerLog::default();
+        log.record("192.168.3.7".parse().unwrap(), "example.com", true);
+        log.record_finished("192.168.3.7".parse().unwrap(), "example.com", 100, 200);
+        assert!(log.snapshot().is_empty());
+
+        set_domain_tracking(true);
+        assert!(domain_tracking_enabled());
+        log.record("192.168.3.7".parse().unwrap(), "example.com", true);
+        log.record_finished("192.168.3.7".parse().unwrap(), "example.com", 100, 200);
+        let snapshot = log.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].bytes_up, 100);
+        assert_eq!(snapshot[0].bytes_down, 200);
+        assert_eq!(snapshot[0].active, 0);
+        set_domain_tracking(false);
     }
 }

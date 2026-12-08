@@ -345,6 +345,10 @@
           byId("zc-hostlist-auto").checked =
             data.settings.hostlist_auto_enabled !== false;
         }
+        if (byId("zc-domain-tracking")) {
+          byId("zc-domain-tracking").checked =
+            data.settings.domain_tracking_enabled === true;
+        }
         if (byId("zc-pc-proxy")) {
           byId("zc-pc-proxy").checked = !!data.pc_proxy_enabled;
         }
@@ -440,6 +444,9 @@
             hostlist_auto_enabled: byId("zc-hostlist-auto")
               ? byId("zc-hostlist-auto").checked
               : true,
+            domain_tracking_enabled: byId("zc-domain-tracking")
+              ? byId("zc-domain-tracking").checked
+              : false,
             game_filter_mode: byId("zc-game-mode").value,
             game_tcp_ports: byId("zc-game-tcp").value.trim(),
             game_udp_ports: byId("zc-game-udp").value.trim(),
