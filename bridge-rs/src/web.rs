@@ -662,53 +662,48 @@ fn query_param(query: &str, name: &str) -> Option<String> {
 /// The page an iPhone gets from `/iphone.mobileconfig`.
 ///
 /// Two things shaped it. Apple's global proxy payload is supervised-only ("этот профиль может быть
-/// установлен только на контролируемое устройство"), so the profile now carries a Wi-Fi payload
-/// instead; and a phone on mobile data cannot use a Wi-Fi proxy at all, so the second half of the
-/// page explains the gateway proxy that Google Cast boxes and phones already use. The PAC address is
-/// shown in full and one tap away, because on iOS the "Automatic" proxy field is the only place a
-/// user can type it.
+/// установлен только на контролируемое устройство"), so the profile carries a Wi-Fi payload
+/// instead; and a Wi-Fi payload needs the network name (`SSID_STR`) to be a valid profile at all,
+/// so the page asks for it before handing over the file. The PAC address is also shown in full,
+/// because Settings -> Wi-Fi -> Configure Proxy -> Automatic is the path that needs no profile.
 fn profile_help_page(host: &str, port: u16, lang: &str) -> String {
     let ru = lang.starts_with("ru");
     let pac_url = format!("http://{host}:{port}/proxy.pac");
-    let profile_url = format!("http://{host}:{port}/iphone.mobileconfig?download=1");
-    let proxy_host_port = format!("{host}:{port}");
-    let (title, intro, profile_button, pac_heading, pac_steps, net_heading, net_steps, hint) = if ru {
+    let profile_endpoint = format!("http://{host}:{port}/iphone.mobileconfig");
+    let (title, intro, form_heading, ssid_label, pw_label, button, pac_heading, pac_steps,
+         hint) = if ru {
         (
             "Прокси для iPhone",
-            "На iPhone сайты не открывались, потому что прокси в iOS включается не как на Android. Ниже два рабочих способа — начните с первого.",
-            "Установить профиль (Wi-Fi)",
-            "Способ 1. Настройки iPhone (работает всегда)",
+            "iPhone не открывал сайты, потому что прокси в iOS включается иначе, чем на Android. Ниже два способа — начните с любого.",
+            "Профиль для вашей Wi-Fi (одним касанием)",
+            "Имя вашей Wi-Fi сети",
+            "Пароль Wi-Fi (если сеть открытая — оставьте пустым)",
+            "Установить профиль",
+            "Без профиля: вручную в настройках",
             format!(
                 r#"<li>Настройки → <b>Wi-Fi</b> → нажмите <b>ⓘ</b> у вашей сети.</li>
 <li>Внизу: <b>Настройка прокси</b> → <b>Автоматически</b>.</li>
 <li>В поле «URL» вставьте: <code>{pac_url}</code></li>
 <li>«Сохранить» → откройте сайт в Safari.</li>"#
             ),
-            "Способ 2. Профиль (одним касанием)",
-            r#"<li>Нажмите кнопку выше — iOS предложит установку.</li>
-<li><b>Установить</b> → введите пароль iPhone.</li>
-<li>Если iOS пишет «только на контролируемое устройство» — профиль не подойдёт, используйте способ 1: Apple разрешает глобальный прокси только на управляемых устройствах.</li>
-<li>Профиль прописывает прокси в настройки Wi-Fi; имя сети можно передать кнопкой «Установить профиль для этой Wi-Fi» на шлюзе.</li>"#,
-            "Через мобильную сеть прокси в настройках Wi-Fi не работает: он действует только на Wi-Fi. Для сотовой сети включите прокси <b>на самом шлюзе</b> (там уже есть страница «Настройки ПК»).",
+            "Профиль прописывает прокси в настройки указанной сети; пароль нужен, только чтобы профиль сразу подключил эту сеть. Через мобильную сеть прокси в Wi-Fi не работает.",
         )
     } else {
         (
             "Proxy for iPhone",
-            "The iPhone could not open the sites because iOS configures a proxy differently from Android. Two working ways are below - start with the first.",
-            "Install profile (Wi-Fi)",
-            "Way 1. iPhone Settings (always works)",
+            "The iPhone could not open the sites because iOS configures a proxy differently from Android. Two ways are below - start with either.",
+            "Profile for your Wi-Fi (one tap)",
+            "Your Wi-Fi network name",
+            "Wi-Fi password (leave empty for an open network)",
+            "Install profile",
+            "Without a profile: set it by hand",
             format!(
                 r#"<li>Settings → <b>Wi-Fi</b> → tap <b>ⓘ</b> next to your network.</li>
 <li>At the bottom: <b>Configure Proxy</b> → <b>Automatic</b>.</li>
 <li>In the "URL" field paste: <code>{pac_url}</code></li>
 <li>"Save" → open the site in Safari.</li>"#
             ),
-            "Way 2. Profile (one tap)",
-            r#"<li>Tap the button above — iOS offers to install it.</li>
-<li><b>Install</b> → enter the iPhone passcode.</li>
-<li>If iOS says "can only be installed on a managed device", the profile will not work: use way 1, Apple allows a global proxy only on supervised devices.</li>
-<li>The profile writes the proxy into the Wi-Fi settings; the network name can be sent with the "profile for this Wi-Fi" button on the gateway.</li>"#,
-            "A proxy in Wi-Fi settings does not apply to mobile data. For cellular, enable the proxy <b>on the gateway itself</b> (the dashboard already has that page).",
+            "The profile writes the proxy into that network's settings; the password only lets the profile join the network itself. A Wi-Fi proxy does not apply to mobile data.",
         )
     };
     format!(
@@ -724,7 +719,10 @@ main{{max-width:34rem;margin:0 auto}}
 h1{{font-size:1.35rem;margin:0 0 .5rem}}
 h2{{font-size:1rem;margin:1.6rem 0 .5rem;color:#e6e9ef}}
 p{{margin:0 0 1rem;color:#b6bfcc}}
-a.btn{{display:block;text-align:center;padding:.85rem 1rem;border-radius:.6rem;background:#2f81f7;color:#fff;text-decoration:none;font-weight:600;margin:1.1rem 0}}
+form{{margin:1rem 0 0}}
+label{{display:block;margin:.7rem 0 .25rem;font-size:.9rem;color:#8b95a5}}
+input{{width:100%;box-sizing:border-box;padding:.7rem .8rem;border-radius:.5rem;border:1px solid #2b333e;background:#161b22;color:#e6e9ef;font-size:1rem}}
+button{{width:100%;margin-top:1rem;padding:.85rem 1rem;border:0;border-radius:.6rem;background:#2f81f7;color:#fff;font-weight:600;font-size:1rem}}
 ol{{padding-left:1.2rem;margin:0}}
 li{{margin:.45rem 0}}
 code{{background:#1b2129;padding:.15rem .35rem;border-radius:.3rem;word-break:break-all;font-size:.9em}}
@@ -735,12 +733,18 @@ small{{display:block;margin-top:1.4rem;color:#8b95a5}}
 <body><main>
 <h1>{title}</h1>
 <p>{intro}</p>
-<p class="host">Шлюз: <b>{proxy_host_port}</b></p>
-<a class="btn" href="{profile_url}">{profile_button}</a>
+<p class="host">Шлюз: <b>{host}:{port}</b></p>
+<h2>{form_heading}</h2>
+<form method="get" action="{profile_endpoint}">
+<input type="hidden" name="download" value="1">
+<label for="ssid">{ssid_label}</label>
+<input id="ssid" name="ssid" required autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="HomeWiFi">
+<label for="pw">{pw_label}</label>
+<input id="pw" name="pw" type="text" autocapitalize="off" autocorrect="off" spellcheck="false">
+<button type="submit">{button}</button>
+</form>
 <h2>{pac_heading}</h2>
 <ol>{pac_steps}</ol>
-<h2>{net_heading}</h2>
-<ol>{net_steps}</ol>
 <small>{hint}</small>
 </main></body>
 </html>
@@ -1850,6 +1854,9 @@ mod tests {
         assert!(page.contains("/iphone.mobileconfig?download=1"));
         // The PAC address is the way that works on an unsupervised iPhone, so it must be on the page.
         assert!(page.contains("http://192.168.1.150:8080/proxy.pac"));
+        // A Wi-Fi payload without a network name is rejected by iOS, so the page asks for it.
+        assert!(page.contains("name=\"ssid\""));
+        assert!(page.contains("required"));
 
         // The button itself returns the profile, inline for an iPhone.
         let req = Request::builder()
@@ -1893,6 +1900,7 @@ mod tests {
         let profile = String::from_utf8(body.to_vec()).unwrap();
         assert!(profile.contains("<string>Home Net</string>"));
         assert!(profile.contains("<string>pa ss</string>"));
+        assert!(profile.contains("<key>SSID_STR</key>"));
         assert!(profile.contains("<key>ProxyPACURL</key>"));
         assert!(profile.contains("http://192.168.1.150:8080/proxy.pac"));
         // Never the supervised-only payload: it fails to install on a personal iPhone.

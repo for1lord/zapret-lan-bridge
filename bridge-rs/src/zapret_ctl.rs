@@ -916,21 +916,23 @@ pub fn apple_wifi_proxy_profile(
             .replace('>', "&gt;")
     };
     let pac_url = escaped(pac_url);
-    let ssid = wifi_ssid.map(escaped).unwrap_or_default();
     let password = wifi_password.map(escaped).unwrap_or_default();
-    // Without an SSID the profile only documents the proxy; with one, iOS joins the network and
-    // applies the PAC in a single tap.
-    let wifi_keys = if ssid.is_empty() {
+    // `SSID_STR` is what makes the payload a network: without it iOS refuses the profile (an
+    // `DomainName` is the only substitute and it does not describe a home network). `Any` matches
+    // WPA/WPA2/WPA3 without pinning a cipher, and the password is only there so the profile can
+    // join the network by itself.
+    let ssid = es_ssid(ssid);
+    let password_keys = if password.is_empty() {
         String::new()
     } else {
-        format!(
-            r#"            <key>AutoJoin</key>
+        format!("            <key>Password</key>\n            <string>{password}</string>\n")
+    };
+    let wifi_keys = format!(
+        r#"            <key>AutoJoin</key>
             <true/>
             <key>EncryptionType</key>
-            <string>WPA2</string>
-            <key>Password</key>
-            <string>{password}</string>
-            <key>ProxyType</key>
+            <string>Any</string>
+{password_keys}            <key>ProxyType</key>
             <string>Auto</string>
             <key>ProxyPACURL</key>
             <string>{pac_url}</string>
@@ -939,8 +941,7 @@ pub fn apple_wifi_proxy_profile(
             <key>SSID_STR</key>
             <string>{ssid}</string>
 "#
-        )
-    };
+    );
     let (root_uuid, root_identifier) = profile_identity(&pac_url);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -984,6 +985,59 @@ pub fn apple_wifi_proxy_profile(
 </plist>
 "#
     )
+}
+
+/// The Wi-Fi network this machine is connected to, if any (`netsh wlan show interfaces`).
+///
+/// Used as the default name for an iOS profile: the gateway is usually on the same Wi-Fi the phone
+/// uses, so the profile can be valid even before the user types anything.
+pub fn current_wifi_ssid() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut cmd = Command::new("netsh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.args(["wlan", "show", "interfaces"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        // Localised Windows: "SSID" (English) or "SSID" again in the Russian build, but the field
+        // name never starts with "BSSID", which describes the access point instead.
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("bssid") {
+            continue;
+        }
+        if let Some((_, value)) = trimmed.split_once(':') {
+            if lower.starts_with("ssid") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The network name a profile must carry to be valid.
+///
+/// iOS rejects a Wi-Fi payload without `SSID_STR`, so a blank value would produce a file that fails
+/// during install. Callers must have a name; when they do not, the gateway's own Wi-Fi network is
+/// the best guess available on the machine that serves the profile.
+fn es_ssid(ssid: Option<&str>) -> String {
+    let name = ssid.map(str::trim).filter(|value| !value.is_empty());
+    let name = name
+        .map(str::to_string)
+        .or_else(crate::zapret_ctl::current_wifi_ssid)
+        .unwrap_or_else(|| "Wi-Fi".to_string());
+    name.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 /// Deterministic profile identity (UUID v4 shaped), so reinstalling **updates** the profile instead
@@ -1384,13 +1438,18 @@ mod apple_profile_tests {
 
     #[test]
     fn wifi_profile_is_installable_without_supervision() {
-        let profile = apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", None, None);
+        let profile =
+            apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("Home"), None);
         // The global HTTP proxy payload is supervised-only: on a personal iPhone the install fails
-        // with "profile can only be installed on a managed device", so it must never appear here.
+        // with "profile can only be installed on a managed device".
         assert!(!profile.contains("com.apple.proxy.http.global"));
         assert!(profile.contains("<string>com.apple.wifi.managed</string>"));
-        // A proxy belongs to a network, so without an SSID the profile only documents itself.
-        assert!(!profile.contains("<key>ProxyPACURL</key>"));
+        // `SSID_STR` is mandatory: without it iOS rejects the payload with the SSID_STR error.
+        assert!(profile.contains("<key>SSID_STR</key>"));
+        assert!(profile.contains("<string>Home</string>"));
+        assert!(profile.contains("<key>ProxyPACURL</key>"));
+        assert!(profile.contains("<string>http://192.168.3.2:8080/proxy.pac</string>"));
+        assert!(profile.contains("<string>Any</string>"));
         // Balanced structure, otherwise iOS silently refuses the profile.
         assert_eq!(profile.matches("<dict>").count(), profile.matches("</dict>").count());
         assert_eq!(profile.matches("<array>").count(), profile.matches("</array>").count());
@@ -1398,11 +1457,28 @@ mod apple_profile_tests {
     }
 
     #[test]
+    fn wifi_profile_never_ships_an_empty_network_name() {
+        // A blank name (or a missing one) must still produce a valid payload.
+        for name in [None, Some(""), Some("   ")] {
+            let profile =
+                apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", name, None);
+            let ssid = profile
+                .lines()
+                .skip_while(|line| !line.contains("SSID_STR"))
+                .nth(1)
+                .unwrap()
+                .trim();
+            assert!(ssid.starts_with("<string>"), "{ssid}");
+            assert_ne!(ssid, "<string></string>");
+        }
+    }
+
+    #[test]
     fn wifi_profile_identity_is_stable() {
         // Reinstalling must update the existing profile instead of adding a second, conflicting one.
-        let once = apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", None, None);
-        let twice = apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", None, None);
-        assert_eq!(once, twice);
+        let pac = "http://192.168.3.2:8080/proxy.pac";
+        let once = apple_wifi_proxy_profile(pac, Some("Home"), None);
+        assert_eq!(once, apple_wifi_proxy_profile(pac, Some("Home"), None));
         let uuid_line = once
             .lines()
             .skip_while(|line| !line.contains("PayloadUUID"))
@@ -1411,24 +1487,22 @@ mod apple_profile_tests {
             .trim();
         assert!(uuid_line.starts_with("<string>"), "{uuid_line}");
         assert_eq!(uuid_line.matches('-').count(), 4);
-        // A different PAC URL is a different profile (a moved gateway).
+        // A moved gateway is a different profile.
         assert_ne!(
             once,
-            apple_wifi_proxy_profile("http://192.168.3.7:8080/proxy.pac", None, None)
+            apple_wifi_proxy_profile("http://192.168.3.7:8080/proxy.pac", Some("Home"), None)
         );
     }
 
     #[test]
-    fn wifi_profile_can_carry_the_network_itself() {
-        let profile = apple_wifi_proxy_profile(
-            "http://192.168.3.2:8080/proxy.pac",
-            Some("Home"),
-            Some("pw&1"),
-        );
-        assert!(profile.contains("<key>SSID_STR</key>"));
-        assert!(profile.contains("<string>Home</string>"));
+    fn wifi_profile_escapes_the_network_name() {
+        let profile =
+            apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("A&B<c>"), Some("pw&1"));
+        assert!(profile.contains("<string>A&amp;B&lt;c&gt;</string>"));
         assert!(profile.contains("<string>pw&amp;1</string>"));
-        assert!(profile.contains("<key>ProxyType</key>"));
+        // No password, no empty `<string></string>` that iOS could read as a network password.
+        let open = apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("Home"), None);
+        assert!(!open.contains("<key>Password</key>"));
     }
 }
 
