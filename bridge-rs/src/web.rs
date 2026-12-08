@@ -648,6 +648,7 @@ async fn system_status_handler(State(state): State<Arc<WebState>>) -> Json<Syste
             bytes_remote_to_client: snap.bytes_remote_to_client,
             errors_count: snap.errors_count,
             uptime_seconds: uptime,
+            peers: state.metrics.peers.snapshot(),
         },
         update_version,
     })
