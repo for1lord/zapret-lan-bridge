@@ -18,12 +18,7 @@ jobs:
       - name: Update the Rust toolchain
         run: rustup update stable
       - name: Unit tests
-        shell: pwsh
-        run: |
-          cargo test --locked --lib --bins 2>&1 | Tee-Object -FilePath t.log
-          $code = $LASTEXITCODE
-          if ($code -ne 0) { Get-Content t.log | Select-String -Pattern 'error|panicked|-->|expected|found' | ForEach-Object { Write-Output "::error title=t::$($_.Line)" } }
-          exit $code
+        run: cargo test --locked --lib --bins
       - name: Build Windows x64 executable
         env:
           RUSTFLAGS: -C target-feature=+crt-static
