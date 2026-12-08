@@ -743,41 +743,18 @@ pub(crate) fn should_split_tls(should_route: bool) -> bool {
     if !should_route {
         return false;
     }
-    // Splitting is legal TLS as long as both records are well formed (see
-    // `split_tls_client_hello`); it only buys anything when the PC has no local DPI to do the job,
-    // so the default follows the Zapret service state.
-    match std::env::var("BRIDGE_TLS_SPLIT")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("off" | "0" | "false") => false,
-        Some("always" | "1" | "true") => true,
-        _ => !is_zapret_service_active_cached(),
-    }
-}
-
-fn is_zapret_service_active_cached() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    static LAST_CHECK_SEC: AtomicU64 = AtomicU64::new(0);
-    static LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-    let start = EPOCH.get_or_init(Instant::now);
-    let now_sec = start.elapsed().as_secs().max(1);
-    let prev = LAST_CHECK_SEC.load(Ordering::Relaxed);
-    if prev != 0 && now_sec.saturating_sub(prev) < 5 {
-        return LAST_ACTIVE.load(Ordering::Relaxed);
-    }
-    let active = crate::menu::query_zapret_service_fast()
-        .map(|(running, _)| running)
-        .unwrap_or(false);
-    LAST_ACTIVE.store(active, Ordering::Relaxed);
-    LAST_CHECK_SEC.store(now_sec, Ordering::Relaxed);
-    active
+    // Off unless explicitly requested. A SOCKS/HTTP tunnel is a plain byte relay; rewriting the
+    // client's TLS here duplicates what the gateway's own winws already does and only adds ways for
+    // the handshake to break. Phones and TVs are the most sensitive clients (Network.framework
+    // rejects anything it dislikes with ERR_SSL_PROTOCOL_ERROR), so the proxy forwards ClientHello
+    // untouched and DPI evasion stays winws' job.
+    matches!(
+        std::env::var("BRIDGE_TLS_SPLIT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("always" | "1" | "true")
+    )
 }
 
 /// Splits a TLS ClientHello into two valid records so DPI sees two fragments.
@@ -1333,8 +1310,11 @@ mod tests {
         // iOS rejected with ERR_SSL_PROTOCOL_ERROR.
         let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c];
         hello.extend_from_slice(&[0xBB; 12]);
-        let (_, r2) = split_tls_client_hello(&hello).unwrap();
-        assert_eq!(r2[5], 0x01, "second record must start with a handshake message type");
+        let (r1, r2) = split_tls_client_hello(&hello).unwrap();
+        // The cut is inside the handshake header, so the first record carries exactly the type and
+        // length and the second begins with body bytes - both records are well formed.
+        assert_eq!(&r1[5..], &[0x01, 0x00, 0x00, 0x0c]);
+        assert_eq!(r2.len(), 5 + 12);
         // Non-ClientHello and non-TLS payloads are forwarded untouched.
         let mut server_hello = hello.clone();
         server_hello[5] = 0x02;
