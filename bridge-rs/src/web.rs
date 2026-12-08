@@ -527,18 +527,7 @@ async fn serve_mobileconfig(
         embedded_default.to_string()
     };
 
-    let is_ios = req
-        .headers()
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .map(|ua| ua.contains("iPhone") || ua.contains("iPad") || ua.contains("Mobile"))
-        .unwrap_or(false);
-
-    let disposition = if is_ios {
-        format!("inline; filename=\"{download_filename}\"")
-    } else {
-        format!("attachment; filename=\"{download_filename}\"")
-    };
+    let disposition = mobileconfig_disposition(req.headers(), download_filename);
 
     let cl = content.len().to_string();
     (
@@ -570,10 +559,33 @@ async fn mobileconfig_supercell_handler(
     .await
 }
 
+/// `inline` for Apple devices, `attachment` for everyone else.
+///
+/// iOS only offers the install sheet when Safari is allowed to render the file itself; with
+/// `attachment` the profile silently lands in "Files" and never reaches Settings. Android, Windows
+/// and Linux have no install sheet, so there a download is the only useful answer.
+fn mobileconfig_disposition(headers: &HeaderMap, download_filename: &str) -> String {
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_apple = ["iphone", "ipad", "ipod", "macintosh", "darwin"]
+        .iter()
+        .any(|needle| ua.contains(needle));
+    if is_apple {
+        format!("inline; filename=\"{download_filename}\"")
+    } else {
+        format!("attachment; filename=\"{download_filename}\"")
+    }
+}
+
 async fn mobileconfig_iphone_handler(
     State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
+    req: Request,
 ) -> Response {
+    let query = req.uri().query().unwrap_or("");
+    let headers = req.headers().clone();
     let host_header = headers.get("host").and_then(|v| v.to_str().ok());
     let (host, port) = pac::resolve_proxy_target(
         host_header,
@@ -581,24 +593,109 @@ async fn mobileconfig_iphone_handler(
         &state.config.default_ip,
         state.config.proxy_port,
     );
+
+    // `?download=1` yields the file itself; a plain link yields the instructions page, so the
+    // hand-off on an iPhone is one tap instead of a file stranded in "Files".
+    if !query.split('&').any(|part| part == "download=1") {
+        let lang = headers
+            .get("accept-language")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let page = profile_help_page(&host, port, lang);
+        let cl = page.len().to_string();
+        return (
+            [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Cache-Control", "no-cache, no-store, must-revalidate"),
+                ("Content-Length", cl.as_str()),
+            ],
+            page,
+        )
+            .into_response();
+    }
     let profile = crate::zapret_ctl::apple_auto_proxy_profile(
         &host,
         port,
         Some(crate::access::BRIDGE_PROXY_TOKEN),
     );
     let cl = profile.len().to_string();
+    let disposition = mobileconfig_disposition(&headers, "zapret-lan-bridge.mobileconfig");
     (
         [
+            // No charset: iOS matches the MIME type exactly before offering the install sheet.
             ("Content-Type", "application/x-apple-aspen-config"),
-            (
-                "Content-Disposition",
-                "attachment; filename=\"zapret-lan-bridge.mobileconfig\"",
-            ),
+            ("Content-Disposition", disposition.as_str()),
+            ("Cache-Control", "no-cache, no-store, must-revalidate"),
             ("Content-Length", cl.as_str()),
         ],
         profile,
     )
         .into_response()
+}
+
+/// A short page written in the language of the request, for the cases where iOS can only offer the
+/// profile as a file and the user has to open it from "Files" by hand.
+fn profile_help_page(host: &str, port: u16, lang: &str) -> String {
+    let ru = lang.starts_with("ru");
+    let download = format!("http://{host}:{port}/iphone.mobileconfig?download=1");
+    let steps = if ru {
+        format!(
+            r#"<li>Нажмите кнопку ниже — Safari скачает файл профиля в «Файлы».</li>
+<li>Откройте «Файлы» → «Загрузки» и нажмите на <b>zapret-lan-bridge.mobileconfig</b>.</li>
+<li>Настройки откроются сами: «Профиль загружен» → <b>Установить</b> → введите пароль iPhone.</li>
+<li>Настройки → Wi-Fi → ваша сеть → «Настройка прокси» должно стать <b>Автоматически</b>.</li>"#
+        )
+    } else {
+        format!(
+            r#"<li>Tap the button below — Safari downloads the profile into "Files".</li>
+<li>Open "Files" → "Downloads" and tap <b>zapret-lan-bridge.mobileconfig</b>.</li>
+<li>Settings opens by itself: "Profile Downloaded" → <b>Install</b> → enter the iPhone passcode.</li>
+<li>Settings → Wi-Fi → your network → "Configure Proxy" should become <b>Automatic</b>.</li>"#
+        )
+    };
+    let (title, intro, button, hint) = if ru {
+        (
+            "Профиль прокси для iPhone",
+            "Чтобы сайты, которые идут через шлюз, открывались и на iPhone, установите профиль настройки прокси. Это одна установка, потом всё работает как на Android.",
+            "Скачать профиль",
+            "Установку выполняет только сам iPhone: подтвердите её в Настройках.",
+        )
+    } else {
+        (
+            "Proxy profile for iPhone",
+            "To open the sites that go through the gateway on an iPhone as well, install the proxy configuration profile. One installation, then it works like on Android.",
+            "Download profile",
+            "Only the iPhone itself can install it: confirm in Settings.",
+        )
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="{lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;padding:24px;background:#0f1216;color:#e6e9ef;line-height:1.5}}
+main{{max-width:34rem;margin:0 auto}}
+h1{{font-size:1.35rem;margin:0 0 .6rem}}
+p{{margin:0 0 1rem;color:#b6bfcc}}
+a.btn{{display:block;text-align:center;padding:.85rem 1rem;border-radius:.6rem;background:#2f81f7;color:#fff;text-decoration:none;font-weight:600;margin:1.2rem 0}}
+ol{{padding-left:1.2rem;margin:0}}
+li{{margin:.4rem 0}}
+small{{display:block;margin-top:1.2rem;color:#8b95a5}}
+</style>
+</head>
+<body><main>
+<h1>{title}</h1>
+<p>{intro}</p>
+<a class="btn" href="{download}">{button}</a>
+<ol>{steps}</ol>
+<small>{hint}</small>
+</main></body>
+</html>
+"#
+    )
 }
 
 async fn mobileconfig_nulls_handler(
@@ -1662,6 +1759,70 @@ mod tests {
         let script = String::from_utf8(body_bytes.to_vec()).unwrap();
         // Credentials are advertised so iOS, which refuses a bare string proxy, can use it too.
         assert!(script.contains("PROXY bridge:zapret-lan-bridge@192.168.1.150:8080; DIRECT"));
+    }
+
+    #[test]
+    fn ios_gets_an_installable_profile_not_a_download() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15".parse().unwrap(),
+        );
+        assert!(mobileconfig_disposition(&headers, "p.mobileconfig").starts_with("inline"));
+        headers.insert("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".parse().unwrap());
+        assert!(mobileconfig_disposition(&headers, "p.mobileconfig").starts_with("attachment"));
+        // A browser that sends no user agent still gets the file rather than an error.
+        assert!(mobileconfig_disposition(&HeaderMap::new(), "p.mobileconfig").starts_with("attachment"));
+    }
+
+    #[tokio::test]
+    async fn iphone_profile_link_offers_an_install_page() {
+        let metrics = Arc::new(ProxyMetrics::new());
+        let config = WebConfig::default_with_port(8080);
+        let router = create_web_router(metrics, config);
+
+        // Plain link: instructions plus the install button, instead of a bare file download.
+        let req = Request::builder()
+            .uri("/iphone.mobileconfig")
+            .header("host", "192.168.1.150:8080")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let page = String::from_utf8(body.to_vec()).unwrap();
+        assert!(page.contains("/iphone.mobileconfig?download=1"));
+
+        // The button itself returns the profile, inline for an iPhone.
+        let req = Request::builder()
+            .uri("/iphone.mobileconfig?download=1")
+            .header("host", "192.168.1.150:8080")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/x-apple-aspen-config"
+        );
+        assert!(resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline"));
     }
 
     #[tokio::test]
