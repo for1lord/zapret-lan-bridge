@@ -27,19 +27,6 @@ pub fn generate_pac_script(proxy_host: &str, proxy_port: u16) -> String {
 
 /// Same policy as [`generate_pac_script`], plus the on-disk anticensority lists.
 pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -> String {
-    generate_served_pac_with_auth(proxy_host, proxy_port, base_dir, None)
-}
-
-/// Same as [`generate_served_pac`], but asks the client to authenticate against the gateway.
-///
-/// iOS only sends traffic to a string proxy when the configuration carries credentials; Android
-/// does not care. Advertising them in the PAC keeps every client on the same code path.
-pub fn generate_served_pac_with_auth(
-    proxy_host: &str,
-    proxy_port: u16,
-    base_dir: &Path,
-    auth_token: Option<&str>,
-) -> String {
     let host = usable_proxy_host(proxy_host, "127.0.0.1");
     let lists = base_dir.join("lists");
     let stamp = format!(
@@ -60,40 +47,22 @@ pub fn generate_served_pac_with_auth(
     let exclude_refs: Vec<&str> = user_excludes.iter().map(String::as_str).collect();
     script.push_str(&js_array("BRIDGE_USER_TARGETS", &target_refs));
     script.push_str(&js_array("BRIDGE_USER_EXCLUDES", &exclude_refs));
-    let auth_credentials = match auth_token {
-        // `host:port` with credentials is accepted by every PAC consumer (Chrome, Safari, Android).
-        Some(token) => format!("{}:{token}@", crate::access::BRIDGE_PROXY_USER),
-        None => String::new(),
-    };
-    script.push_str(&format!(
-        "var BRIDGE_PROXY_AUTH = \"{auth_credentials}\";\n"
-    ));
-    let host_label = host.clone();
-    let port_label = proxy_port.to_string();
     let inner_override = r#"FindProxyForURL = (function (inner) {
     return function (url, host) {
         var h = String(host).toLowerCase();
         // User rules win over the generic policy in both directions.
         if (bridgeListed(h, BRIDGE_USER_EXCLUDES)) return "DIRECT";
-        if (bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY " + BRIDGE_PROXY_AUTH + "{proxy}";
+        if (bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY {proxy}";
         var answer = inner(url, host);
         // A static "direct" bucket (domestic TLD, app store CDN) must not swallow a site the
         // user explicitly added; this is the exact case where the PC worked and the phone did not.
-        if (answer === "DIRECT" && bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY " + BRIDGE_PROXY_AUTH + "{proxy}";
+        if (answer === "DIRECT" && bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY {proxy}";
         return answer;
     };
 })(FindProxyForURL);
 "#
     .replace("{proxy}", &format!("{host}:{proxy_port}; DIRECT"));
     script.push_str(&inner_override);
-    // The generic policy builds "PROXY host:port" without credentials; add them so iOS treats the
-    // proxied sites exactly like Android does.
-    if !auth_credentials.is_empty() {
-        script = script.replace(
-            &format!("PROXY {host_label}:{port_label};"),
-            &format!("PROXY {auth_credentials}{host_label}:{port_label};"),
-        );
-    }
     script
 }
 
