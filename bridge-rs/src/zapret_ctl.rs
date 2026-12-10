@@ -765,7 +765,7 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
         return Err(strategy_failure_message(
             base_dir,
             &selected_name,
-            &win32_exe,
+            &winws_exe,
             &parsed_args,
         ));
     }
