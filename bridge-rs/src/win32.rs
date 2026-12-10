@@ -820,6 +820,44 @@ pub fn service_state(name: &str) -> Result<Option<u32>, i32> {
     }
 }
 
+/// How long to wait for a service to reach `SERVICE_RUNNING` by itself.
+const SERVICE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Starts a service and waits until it is actually running.
+///
+/// `StartServiceW` only reports that the start was *accepted*: the service enters `START_PENDING`
+/// and can go straight to `STOPPED` when the new strategy's `winws.exe` exits immediately (a wrong
+/// arguments file, a missing `WinDivert64.sys`, a preset that does not match the network). Reporting
+/// success on the acceptance alone is what makes the panel say "running" for a process that is not
+/// there - and the reverse, a running strategy shown as stopped, comes from the same gap.
+pub fn service_start_and_wait(name: &str) -> bool {
+    if !service_start(name) {
+        return false;
+    }
+    service_wait_running(name, SERVICE_START_TIMEOUT)
+}
+
+/// Waits until `name` is `SERVICE_RUNNING` (4), `false` on `STOPPED` or after `timeout`.
+pub fn service_wait_running(name: &str, timeout: std::time::Duration) -> bool {
+    const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_STOPPED: u32 = 1;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match service_state(name) {
+            // No service at all: a standalone winws.exe is checked by the caller.
+            Ok(None) => return false,
+            Ok(Some(SERVICE_RUNNING)) => return true,
+            Ok(Some(SERVICE_STOPPED)) => return false,
+            // START_PENDING / STOP_PENDING / CONTINUE_PENDING / PAUSE_PENDING.
+            Ok(Some(_)) | Err(_) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// Creates/updates Zapret via the SCM API, which sees the new image path immediately.
 pub fn configure_zapret_service(command_line: &str) -> bool {
     #[cfg(windows)]

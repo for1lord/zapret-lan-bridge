@@ -616,16 +616,14 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
         return Err("Не удалось запустить службу Zapret. Проверьте драйвер WinDivert.".to_string());
     }
 
-    let started = (0..35).any(|_| {
-        if matches!(win32::service_state("zapret"), Ok(Some(4))) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        false
-    });
-
-    if !started {
-        return Err("Служба Zapret не перешла в состояние RUNNING.".to_string());
+    // The failure this catches matters: with a wrong argument file the service accepts the start and
+    // immediately stops, and then the panel shows a red dot with nothing explaining why.
+    if !win32::service_wait_running("zapret", Duration::from_secs(12))
+        && !win32::is_process_running("winws.exe")
+    {
+        return Err(
+            "Служба Zapret не перешла в состояние RUNNING: winws.exe не запустился с этой стратегией. Проверьте драйвер WinDivert и файл стратегии.".to_string(),
+        );
     }
 
     Ok(selected_name)

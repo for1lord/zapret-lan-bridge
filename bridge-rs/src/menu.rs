@@ -243,7 +243,11 @@ pub fn query_zapret_service_fast() -> Option<(bool, String)> {
     }
 
     let state = win32::service_state("zapret").ok()?;
-    Some((state == Some(4), strategy))
+    // A service in `START_PENDING` (2) - or one that a just-switched strategy has not brought up yet
+    // - has `winws.exe` working already; calling that "stopped" made the panel disagree with the
+    // reality of a strategy that was applied two seconds ago.
+    let running = matches!(state, Some(2) | Some(3) | Some(4));
+    Some((running, strategy))
 }
 
 #[cfg(not(windows))]
@@ -1683,7 +1687,8 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
     if !registered {
         return false;
     }
-    let _ = win32::service_start("zapret");
+    // Wait for the service to settle, so a strategy that dies on start is not reported as fine.
+    let _ = win32::service_start_and_wait("zapret");
     println!("[+] Тихий автозапуск включён при входе в Windows (без окон подтверждения).");
     cmd_start(base_dir)
 }
