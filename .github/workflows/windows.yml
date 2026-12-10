@@ -147,6 +147,12 @@ jobs:
             if (!$helper -or $helper.CommandLine -notmatch '(?:^|\s)--no-h2(?:\s|$)') {
               throw 'The bundled helper was not started with --no-h2'
             }
+            $stage = 'Bundled binary reports the packaged version'
+            $expected = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            $reported = & $exe --version
+            if ($LASTEXITCODE -ne 0 -or "$reported" -notmatch [regex]::Escape($expected)) {
+              throw "Packaged binary reports '$reported' but Cargo.toml says $expected"
+            }
             $stage = 'Primary LAN dashboard'
             $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
             $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
