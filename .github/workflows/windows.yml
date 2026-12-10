@@ -224,6 +224,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          STEP_STARTED_AT: ${{ github.event.head_commit.timestamp }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $zips = @(Get-ChildItem -LiteralPath release -File -Filter '*.zip')
@@ -240,7 +241,13 @@ jobs:
           # A published release is normally left alone, but a publish that targets another commit
           # means its assets were packaged before the final fix: the file said v1.40.9 while the
           # binary came from the previous merge. Refresh exactly that case and nothing else.
-          $stale = $release -and !$release.draft -and ($release.target_commitish -ne $env:GITHUB_SHA)
+          # The first asset tells the same story when only the source tree moved: the archive then
+          # predates the binary that was just built and verified.
+          $firstAsset = if ($release -and $release.assets.Count -gt 0) { ($release.assets | Sort-Object id | Select-Object -First 1) } else { $null }
+          $assetsSkipped = $firstAsset -and ([datetime]$firstAsset.created_at -lt [datetime]$env:STEP_STARTED_AT)
+          $stale = $release -and !$release.draft -and (
+            ($release.target_commitish -ne $env:GITHUB_SHA) -or $assetsSkipped
+          )
           if ($release -and !$release.draft -and !$stale) {
             Write-Host "$tag is already published; no assets were changed"
             exit 0
