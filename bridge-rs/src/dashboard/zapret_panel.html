@@ -45,6 +45,11 @@
           <input type="checkbox" id="zc-domain-tracking">
           <span><strong>Отслеживание доменов</strong> — вести список «Запросы устройств» (кто какой сайт запрашивал, через прокси или напрямую). На каждый запрос тратится немного CPU и памяти, поэтому по умолчанию выключено; включайте, когда нужно разобраться, почему сайт не открывается на телефоне</span>
         </label>
+        <p class="zc-hint" id="zc-tls-risk" hidden></p>
+        <label class="zc-check">
+          <input type="checkbox" id="zc-warn-tls">
+          <span><strong>Предупреждать о стратегиях, ломающих TLS</strong> — если в пресете есть подмена ClientHello (<code>fake-tls-mod</code>) или <code>fake-tls-mod</code>/<code>badseq</code>, предупреждать, что на телефонах и ТВ сайт может давать <code>ERR_SSL_PROTOCOL_ERROR</code>, хотя на ПК он открывается</span>
+        </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-pc-proxy">
           <span><strong>Проводить трафик ПК через шлюз</strong> — включить для Windows тот же PAC <code id="zc-pc-proxy-url">http://127.0.0.1:8080/proxy.pac</code>, что настроен на телефоне и телевизоре. ПК начнёт использовать resolver шлюза (DoH) и общий список правил, поэтому поддомены перестанут отваливаться, когда основная страница уже загрузилась. Телефон и телевизор берут тот же список правил из PAC: после добавления нового сайта перезагрузите на них профиль/ссылку PAC, иначе новое правило до них не доедет</span>

@@ -86,6 +86,14 @@ pub struct ZapretSettings {
     /// Off by default: it costs a lock and a map update on every single proxied request, which is
     /// wasted work on a gateway that only needs to forward bytes.
     pub domain_tracking_enabled: bool,
+    /// Warn when the preset can break the client's TLS handshake (see [`tls_risk_of_args`]).
+    ///
+    /// Some presets inject a fake ClientHello with its own SNI, or a sequence number the server
+    /// never saw. The gateway PC may survive that, but phones and TVs whose request goes through the
+    /// proxy end up with `ERR_SSL_PROTOCOL_ERROR`. Both such presets are the `FAKE TLS AUTO` family,
+    /// which is exactly what the user hit: switching to `ALT11` fixed it. The check is a warning, not
+    /// a block, because it is their machine.
+    pub warn_on_tls_risky_strategy: bool,
 }
 
 impl Default for ZapretSettings {
@@ -100,6 +108,7 @@ impl Default for ZapretSettings {
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
             domain_tracking_enabled: false,
+            warn_on_tls_risky_strategy: true,
         }
     }
 }
@@ -658,6 +667,50 @@ fn recent_windivert_log() -> Option<String> {
     })
 }
 
+/// Preset flags that make `winws` hand the client a fake TLS handshake instead of the server's.
+///
+/// Why they break phones and not the PC:
+///  * `--dpi-desync-fake-tls-mod=...sni=...` rewrites the injected ClientHello and, on some builds,
+///    the one that reaches the server - the certificate then no longer matches, and iOS/Safari
+///    reports "connection is not private" / `ERR_SSL_PROTOCOL_ERROR` while YouTube (a different
+///    profile/chain) keeps working;
+///  * `--dpi-desync-fooling=badseq` sends a deliberately wrong sequence number; the client stack
+///    tolerates it, a phone's does not always.
+///
+/// Returns the reason in plain words, or `None` when the preset only splits/fakes in a way that
+/// leaves the real handshake intact (ALT11, ALT12's `fake-tls-mod=none`, ALT2, ALT13...).
+pub fn tls_risk_of_args(args: &str) -> Option<String> {
+    let mut reasons: Vec<&str> = Vec::new();
+    if args.contains("fake-tls-mod=") {
+        let has_none_only = args
+            .match_indices("fake-tls-mod=")
+            .all(|(idx, _)| args[idx + "fake-tls-mod=".len()..].starts_with("none"));
+        if !has_none_only {
+            reasons.push("подмена ClientHello (fake-tls-mod)");
+        }
+    }
+    if args.contains("fooling=badseq") {
+        reasons.push("фальшивый номер последовательности (badseq)");
+    }
+    if args.contains("dpi-desync=multidisorder") {
+        reasons.push("переупорядочивание пакетов (multidisorder)");
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join(", "))
+    }
+}
+
+/// Short, human answer for the panel and the console.
+pub fn tls_risk_hint(reasons: &str) -> String {
+    format!(
+        "Стратегия может ломать TLS на телефонах и ТВ: {reasons}. На ПК и YouTube это обычно не видно, \
+         а на iPhone появляется ERR_SSL_PROTOCOL_ERROR. Если сайт не открывается на телефоне — выберите \
+         стратегию без «FAKE TLS AUTO», например ALT11."
+    )
+}
+
 /// Applies `settings` and installs/restarts the `zapret` Windows service with the selected strategy.
 pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> Result<String, String> {
     if !cfg!(windows) {
@@ -720,6 +773,13 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
 
     if parsed_args.contains("--dpi-desync-fooling=ts") {
         let _ = enable_tcp_timestamps();
+    }
+    // Reported, not refused: the preset is the user's choice, but the consequence must be visible
+    // before they spend an evening debugging a phone.
+    if settings.warn_on_tls_risky_strategy {
+        if let Some(reasons) = tls_risk_of_args(&parsed_args) {
+            eprintln!("[!] {}", tls_risk_hint(&reasons));
+        }
     }
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
@@ -2022,6 +2082,7 @@ mod tests {
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
             domain_tracking_enabled: false,
+            warn_on_tls_risky_strategy: true,
         };
         assert_eq!(
             s.effective_game_ports(),
@@ -2039,6 +2100,31 @@ mod tests {
 
         s.game_filter_mode = GameFilterMode::Disabled;
         assert_eq!(s.effective_game_ports(), ("12".into(), "12".into()));
+    }
+
+    #[test]
+    fn risky_tls_presets_are_recognised_and_safe_ones_are_not() {
+        // The exact difference the user hit: FAKE TLS AUTO broke the phone, ALT11 worked.
+        let risky = "--filter-tcp=443 --dpi-desync=fake,multidisorder --dpi-desync-fooling=badseq --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com";
+        let reasons = tls_risk_of_args(risky).expect("FAKE TLS AUTO must be flagged");
+        assert!(reasons.contains("fake-tls-mod"), "{reasons}");
+        assert!(reasons.contains("badseq"), "{reasons}");
+
+        let safe = "--filter-tcp=443 --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-fooling=ts --dpi-desync-repeats=8 --dpi-desync-fake-tls=\"bin/tls_clienthello_www_google_com.bin\"";
+        assert_eq!(tls_risk_of_args(safe), None);
+
+        // `fake-tls-mod=none` is not a rewrite, so ALT12 is fine.
+        let none_mod = "--dpi-desync=fake,multisplit --dpi-desync-fake-tls-mod=none";
+        assert_eq!(tls_risk_of_args(none_mod), None);
+        // ...but a mixed chain with a real rewrite is not.
+        assert!(tls_risk_of_args(
+            "--dpi-desync-fake-tls-mod=none --dpi-desync-fake-tls-mod=dupsid"
+        )
+        .is_some());
+
+        let hint = tls_risk_hint("badseq");
+        assert!(hint.contains("ERR_SSL_PROTOCOL_ERROR"));
+        assert!(hint.contains("ALT11"));
     }
 
     #[test]
@@ -2103,6 +2189,7 @@ mod tests {
             google_narrow_mode: true,
             hostlist_auto_enabled: true,
             domain_tracking_enabled: false,
+            warn_on_tls_risky_strategy: true,
         };
 
         let args =

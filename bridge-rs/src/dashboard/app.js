@@ -367,6 +367,13 @@
         if (byId("zc-domain-tracking")) {
           byId("zc-domain-tracking").checked =
             data.settings.domain_tracking_enabled === true;
+          byId("zc-warn-tls").checked =
+            data.settings.warn_on_tls_risky_strategy !== false;
+          const risk = byId("zc-tls-risk");
+          if (risk) {
+            risk.textContent = data.tls_risk || "";
+            risk.hidden = !data.tls_risk;
+          }
         }
         if (byId("zc-pc-proxy")) {
           byId("zc-pc-proxy").checked = !!data.pc_proxy_enabled;
@@ -463,6 +470,7 @@
             hostlist_auto_enabled: byId("zc-hostlist-auto")
               ? byId("zc-hostlist-auto").checked
               : true,
+            warn_on_tls_risky_strategy: byId("zc-warn-tls").checked,
             domain_tracking_enabled: byId("zc-domain-tracking")
               ? byId("zc-domain-tracking").checked
               : false,

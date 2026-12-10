@@ -1122,6 +1122,11 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
     if parsed_args.contains("--dpi-desync-fooling=ts") {
         let _ = crate::zapret_ctl::enable_tcp_timestamps();
     }
+    if settings.warn_on_tls_risky_strategy {
+        if let Some(reasons) = crate::zapret_ctl::tls_risk_of_args(&parsed_args) {
+            eprintln!("[!] {}", crate::zapret_ctl::tls_risk_hint(&reasons));
+        }
+    }
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 
