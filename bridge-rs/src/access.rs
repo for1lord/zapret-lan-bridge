@@ -28,6 +28,7 @@ static SNAPSHOT: LazyLock<Mutex<Option<Snapshot>>> = LazyLock::new(|| Mutex::new
 
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 
+
 fn snapshot() -> Snapshot {
     let mut guard = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
     let fresh = guard

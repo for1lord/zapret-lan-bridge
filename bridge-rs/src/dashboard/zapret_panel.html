@@ -41,6 +41,16 @@
           <input type="checkbox" id="zc-hostlist-auto" checked>
           <span><strong>Автообнаружение доменов на ПК</strong> — автоматически записывать недоступные домены в <code>list-general-user.txt</code> с учётом исключений (<code>--hostlist-auto</code>)</span>
         </label>
+        <label class="zc-check">
+          <input type="checkbox" id="zc-domain-tracking">
+          <span><strong>Отслеживание доменов</strong> — вести список «Запросы устройств» (кто какой сайт запрашивал, через прокси или напрямую). На каждый запрос тратится немного CPU и памяти, поэтому по умолчанию выключено; включайте, когда нужно разобраться, почему сайт не открывается на телефоне</span>
+        </label>
+        <label class="zc-check">
+          <input type="checkbox" id="zc-pc-proxy">
+          <span><strong>Проводить трафик ПК через шлюз</strong> — включить для Windows тот же PAC <code id="zc-pc-proxy-url">http://127.0.0.1:8080/proxy.pac</code>, что настроен на телефоне и телевизоре. ПК начнёт использовать resolver шлюза (DoH) и общий список правил, поэтому поддомены перестанут отваливаться, когда основная страница уже загрузилась. Телефон и телевизор берут тот же список правил из PAC: после добавления нового сайта перезагрузите на них профиль/ссылку PAC, иначе новое правило до них не доедет</span>
+        </label>
+        <p class="zc-hint" id="zc-pc-proxy-hint"></p>
+        <p class="zc-hint" id="zc-pc-proxy-lan"></p>
       </div>
 
       <div class="zc-card">
@@ -135,6 +145,23 @@
         <h4>Глобальные метки TCP Timestamps</h4>
         <p class="hint">Включает параметр <code>netsh interface tcp set global timestamps=enabled</code>, нужный стратегиям с модификатором <code>ts</code>.</p>
         <button type="button" class="button secondary" data-zctool="enable_tcp_timestamps">Включить TCP Timestamps</button>
+      </div>
+      <div class="zc-card">
+        <h4>Доступ с телефона и телевизора</h4>
+        <p class="hint">Если на телефоне не открывается даже адрес шлюза или PAC не загружается, значит Windows блокирует входящие: правило брандмауэра должно действовать и для «общедоступной» сети, а не только для «частной».</p>
+        <button type="button" class="button secondary" data-zctool="open_firewall">Открыть порты 8080/1080/1443</button>
+      </div>
+      <div class="zc-card">
+        <h4>Установка скачанного обновления</h4>
+        <p class="hint">Если вы уже скачали <code>zapret-lan-bridge-v*.zip</code>, распаковывать его вручную не нужно: установщик сам остановит службу и шлюз, заменит файлы и запустит новую версию. Архив ищется в папке программы, «Загрузках», «Рабочем столе», «Документах» и во временной папке — путь указывать не требуется.</p>
+        <p class="hint" id="zc-update-zip-state"></p>
+        <button type="button" class="button secondary" data-zctool="install_update" id="zc-btn-install-update">Установить найденный архив</button>
+      </div>
+      <div class="zc-card">
+        <h4>Автозапуск при входе в Windows</h4>
+        <p class="hint">Создаёт задачу Планировщика <code>Zapret_TV_Bridge</code>. Без неё после перезагрузки шлюз не поднимается сам: панель, PAC и прокси на 8080 остаются недоступны.</p>
+        <p class="hint" id="zc-autostart-state"></p>
+        <button type="button" class="button secondary" data-zctool="enable_autostart" id="zc-btn-autostart">Включить автозапуск</button>
       </div>
       <div class="zc-card">
         <h4>Синхронизация базы доменов</h4>

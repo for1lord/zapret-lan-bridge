@@ -9,6 +9,7 @@ pub mod pac;
 pub mod proxy;
 pub mod router;
 pub mod socks5;
+pub mod system_proxy;
 pub mod updater;
 pub mod web;
 pub mod win32;

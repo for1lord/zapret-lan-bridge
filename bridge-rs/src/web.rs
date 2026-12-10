@@ -375,6 +375,8 @@ pub struct StatsResponse {
     pub bytes_remote_to_client: u64,
     pub errors_count: u64,
     pub uptime_seconds: u64,
+    /// Recent requests per LAN device, newest first (see `PeerLog`).
+    pub peers: Vec<crate::metrics::PeerActivity>,
 }
 
 /// Creates the Axum router for local requests (without mutable domain rules API).
@@ -429,6 +431,9 @@ pub fn create_web_router_with_router(
         .route("/nullsproxy.mobileconfig", get(mobileconfig_nulls_handler))
         .route("/yandexdns.mobileconfig", get(mobileconfig_yandex_handler))
         .route("/dns.mobileconfig", get(mobileconfig_yandex_handler))
+        // iOS has no PAC field in Settings; this profile installs the same PAC the PC uses.
+        .route("/iphone.mobileconfig", get(mobileconfig_iphone_handler))
+        .route("/apple.mobileconfig", get(mobileconfig_iphone_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/stats/", get(stats_handler))
         .route("/stats", get(stats_handler))
@@ -517,18 +522,7 @@ async fn serve_mobileconfig(
         embedded_default.to_string()
     };
 
-    let is_ios = req
-        .headers()
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .map(|ua| ua.contains("iPhone") || ua.contains("iPad") || ua.contains("Mobile"))
-        .unwrap_or(false);
-
-    let disposition = if is_ios {
-        format!("inline; filename=\"{download_filename}\"")
-    } else {
-        format!("attachment; filename=\"{download_filename}\"")
-    };
+    let disposition = mobileconfig_disposition(req.headers(), download_filename);
 
     let cl = content.len().to_string();
     (
@@ -558,6 +552,204 @@ async fn mobileconfig_supercell_handler(
         "Supercell_Gaming_COMSS.mobileconfig",
     )
     .await
+}
+
+/// `inline` for Apple devices, `attachment` for everyone else.
+///
+/// iOS only offers the install sheet when Safari is allowed to render the file itself; with
+/// `attachment` the profile silently lands in "Files" and never reaches Settings. Android, Windows
+/// and Linux have no install sheet, so there a download is the only useful answer.
+fn mobileconfig_disposition(headers: &HeaderMap, download_filename: &str) -> String {
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_apple = ["iphone", "ipad", "ipod", "macintosh", "darwin"]
+        .iter()
+        .any(|needle| ua.contains(needle));
+    if is_apple {
+        format!("inline; filename=\"{download_filename}\"")
+    } else {
+        format!("attachment; filename=\"{download_filename}\"")
+    }
+}
+
+async fn mobileconfig_iphone_handler(
+    State(state): State<Arc<WebState>>,
+    req: Request,
+) -> Response {
+    let query = req.uri().query().unwrap_or("");
+    let headers = req.headers().clone();
+    let host_header = headers.get("host").and_then(|v| v.to_str().ok());
+    let (host, port) = pac::resolve_proxy_target(
+        host_header,
+        None,
+        &state.config.default_ip,
+        state.config.proxy_port,
+    );
+
+    // `?download=1` yields the file itself; a plain link yields the instructions page, so the
+    // hand-off on an iPhone is one tap instead of a file stranded in "Files".
+    if !query.split('&').any(|part| part == "download=1") {
+        let lang = headers
+            .get("accept-language")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let page = profile_help_page(&host, port, lang);
+        let cl = page.len().to_string();
+        return (
+            [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Cache-Control", "no-cache, no-store, must-revalidate"),
+                ("Content-Length", cl.as_str()),
+            ],
+            page,
+        )
+            .into_response();
+    }
+    let ssid = query_param(query, "ssid");
+    let password = query_param(query, "pw");
+    let pac_url = format!("http://{host}:{port}/proxy.pac");
+    let profile = crate::zapret_ctl::apple_wifi_proxy_profile(
+        &pac_url,
+        ssid.as_deref(),
+        password.as_deref(),
+    );
+    let cl = profile.len().to_string();
+    let disposition = mobileconfig_disposition(&headers, "zapret-lan-bridge.mobileconfig");
+    (
+        [
+            // No charset: iOS matches the MIME type exactly before offering the install sheet.
+            ("Content-Type", "application/x-apple-aspen-config"),
+            ("Content-Disposition", disposition.as_str()),
+            ("Cache-Control", "no-cache, no-store, must-revalidate"),
+            ("Content-Length", cl.as_str()),
+        ],
+        profile,
+    )
+        .into_response()
+}
+
+/// Percent-decodes one query parameter, so an SSID with spaces or Cyrillic survives the round trip.
+fn query_param(query: &str, name: &str) -> Option<String> {
+    let raw = query
+        .split('&')
+        .find_map(|part| part.strip_prefix(&format!("{name}=")))?;
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => out.push(b' '),
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                index += 2;
+            }
+            byte => out.push(byte),
+        }
+        index += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+/// The page an iPhone gets from `/iphone.mobileconfig`.
+///
+/// Two things shaped it. Apple's global proxy payload is supervised-only ("этот профиль может быть
+/// установлен только на контролируемое устройство"), so the profile carries a Wi-Fi payload
+/// instead; and a Wi-Fi payload needs the network name (`SSID_STR`) to be a valid profile at all,
+/// so the page asks for it before handing over the file. The PAC address is also shown in full,
+/// because Settings -> Wi-Fi -> Configure Proxy -> Automatic is the path that needs no profile.
+fn profile_help_page(host: &str, port: u16, lang: &str) -> String {
+    let ru = lang.starts_with("ru");
+    let pac_url = format!("http://{host}:{port}/proxy.pac");
+    let profile_endpoint = format!("http://{host}:{port}/iphone.mobileconfig");
+    let (title, intro, form_heading, ssid_label, pw_label, button, pac_heading, pac_steps,
+         hint) = if ru {
+        (
+            "Прокси для iPhone",
+            "iPhone не открывал сайты, потому что прокси в iOS включается иначе, чем на Android. Ниже два способа — начните с любого.",
+            "Профиль для вашей Wi-Fi (одним касанием)",
+            "Имя вашей Wi-Fi сети",
+            "Пароль Wi-Fi (если сеть открытая — оставьте пустым)",
+            "Установить профиль",
+            "Без профиля: вручную в настройках",
+            format!(
+                r#"<li>Настройки → <b>Wi-Fi</b> → нажмите <b>ⓘ</b> у вашей сети.</li>
+<li>Внизу: <b>Настройка прокси</b> → <b>Автоматически</b>.</li>
+<li>В поле «URL» вставьте: <code>{pac_url}</code></li>
+<li>«Сохранить» → откройте сайт в Safari.</li>"#
+            ),
+            "Профиль прописывает прокси в настройки указанной сети; пароль нужен, только чтобы профиль сразу подключил эту сеть. Через мобильную сеть прокси в Wi-Fi не работает.",
+        )
+    } else {
+        (
+            "Proxy for iPhone",
+            "The iPhone could not open the sites because iOS configures a proxy differently from Android. Two ways are below - start with either.",
+            "Profile for your Wi-Fi (one tap)",
+            "Your Wi-Fi network name",
+            "Wi-Fi password (leave empty for an open network)",
+            "Install profile",
+            "Without a profile: set it by hand",
+            format!(
+                r#"<li>Settings → <b>Wi-Fi</b> → tap <b>ⓘ</b> next to your network.</li>
+<li>At the bottom: <b>Configure Proxy</b> → <b>Automatic</b>.</li>
+<li>In the "URL" field paste: <code>{pac_url}</code></li>
+<li>"Save" → open the site in Safari.</li>"#
+            ),
+            "The profile writes the proxy into that network's settings; the password only lets the profile join the network itself. A Wi-Fi proxy does not apply to mobile data.",
+        )
+    };
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="{lang}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+<style>
+body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:0;padding:24px;background:#0f1216;color:#e6e9ef;line-height:1.55}}
+main{{max-width:34rem;margin:0 auto}}
+h1{{font-size:1.35rem;margin:0 0 .5rem}}
+h2{{font-size:1rem;margin:1.6rem 0 .5rem;color:#e6e9ef}}
+p{{margin:0 0 1rem;color:#b6bfcc}}
+form{{margin:1rem 0 0}}
+label{{display:block;margin:.7rem 0 .25rem;font-size:.9rem;color:#8b95a5}}
+input{{width:100%;box-sizing:border-box;padding:.7rem .8rem;border-radius:.5rem;border:1px solid #2b333e;background:#161b22;color:#e6e9ef;font-size:1rem}}
+button{{width:100%;margin-top:1rem;padding:.85rem 1rem;border:0;border-radius:.6rem;background:#2f81f7;color:#fff;font-weight:600;font-size:1rem}}
+ol{{padding-left:1.2rem;margin:0}}
+li{{margin:.45rem 0}}
+code{{background:#1b2129;padding:.15rem .35rem;border-radius:.3rem;word-break:break-all;font-size:.9em}}
+small{{display:block;margin-top:1.4rem;color:#8b95a5}}
+.host{{margin:0 0 1rem;color:#8b95a5;font-size:.9rem}}
+</style>
+</head>
+<body><main>
+<h1>{title}</h1>
+<p>{intro}</p>
+<p class="host">Шлюз: <b>{host}:{port}</b></p>
+<h2>{form_heading}</h2>
+<form method="get" action="{profile_endpoint}">
+<input type="hidden" name="download" value="1">
+<label for="ssid">{ssid_label}</label>
+<input id="ssid" name="ssid" required autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="HomeWiFi">
+<label for="pw">{pw_label}</label>
+<input id="pw" name="pw" type="text" autocapitalize="off" autocorrect="off" spellcheck="false">
+<button type="submit">{button}</button>
+</form>
+<h2>{pac_heading}</h2>
+<ol>{pac_steps}</ol>
+<small>{hint}</small>
+</main></body>
+</html>
+"#
+    )
 }
 
 async fn mobileconfig_nulls_handler(
@@ -598,6 +790,7 @@ async fn stats_handler(State(state): State<Arc<WebState>>) -> Json<StatsResponse
         bytes_remote_to_client: snap.bytes_remote_to_client,
         errors_count: snap.errors_count,
         uptime_seconds: uptime,
+        peers: state.metrics.peers.snapshot(),
     })
 }
 
@@ -615,6 +808,7 @@ async fn system_status_handler(State(state): State<Arc<WebState>>) -> Json<Syste
             bytes_remote_to_client: snap.bytes_remote_to_client,
             errors_count: snap.errors_count,
             uptime_seconds: uptime,
+            peers: state.metrics.peers.snapshot(),
         },
         update_version,
     })
@@ -709,13 +903,28 @@ struct ZapretConfigResponse {
     settings: crate::zapret_ctl::ZapretSettings,
     fakes: crate::zapret_ctl::ActiveFakesStatus,
     diagnostics: Vec<crate::zapret_ctl::DiagnosticItem>,
+    /// Opt-in: the gateway PC itself uses `http://127.0.0.1:<port>/proxy.pac`.
+    pc_proxy_enabled: bool,
+    pc_proxy_active: bool,
+    /// Loopback PAC used by the PC itself (`http://127.0.0.1:<port>/proxy.pac`).
+    pc_proxy_pac_url: String,
+    /// Same PAC on the LAN address, for phones and TVs that need an explicit IP.
+    pc_proxy_lan_url: String,
+    /// `false` means the bridge does not come back after a Windows reboot.
+    autostart_enabled: bool,
+    /// A newer release archive was found locally and can be installed with one click.
+    update_zip_available: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SaveZapretConfigRequest {
     #[serde(default)]
     apply_service: bool,
+    #[serde(default)]
     settings: crate::zapret_ctl::ZapretSettings,
+    /// Omitted by older dashboards: keep the current PC proxy mode untouched.
+    #[serde(default)]
+    pc_proxy_enabled: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -767,6 +976,8 @@ async fn zapret_config_get_handler(
     }
 
     let base_dir = state.config.base_dir.clone();
+    let proxy_port = state.config.proxy_port;
+    let lan_ip = state.config.default_ip.clone();
     let resp = tokio::task::spawn_blocking(move || {
         let (service_active, active_strategy) =
             crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
@@ -785,6 +996,23 @@ async fn zapret_config_get_handler(
             settings,
             fakes,
             diagnostics,
+            pc_proxy_enabled: crate::system_proxy::is_enabled(&base_dir),
+            pc_proxy_active: crate::system_proxy::is_active(proxy_port),
+            pc_proxy_pac_url: crate::system_proxy::pac_url(proxy_port),
+            pc_proxy_lan_url: {
+                let host = crate::pac::usable_proxy_host(&lan_ip, "127.0.0.1");
+                format!("http://{host}:{proxy_port}/proxy.pac")
+            },
+            autostart_enabled: crate::menu::is_startup_enabled(),
+            update_zip_available: crate::updater::find_release_zip(
+                &base_dir,
+                Some(crate::updater::CURRENT_VERSION),
+            )
+            .and_then(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_string())
+            }),
         }
     })
     .await;
@@ -821,22 +1049,54 @@ async fn zapret_config_post_handler(
 
     let base_dir = state.config.base_dir.clone();
     let apply_service = payload.apply_service;
+    let proxy_port = state.config.proxy_port;
+    let pc_proxy_enabled = payload.pc_proxy_enabled;
     let mut settings = payload.settings;
 
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         settings.save(&base_dir)?;
+        // Applied immediately: the checkbox must take effect without restarting the bridge.
+        crate::metrics::set_domain_tracking(settings.domain_tracking_enabled);
         let lists_dir = base_dir.join("lists");
         if lists_dir.is_dir() {
             let _ = crate::zapret_ctl::prepare_runtime_lists(&base_dir, &lists_dir, &settings);
         }
-        if apply_service {
-            let applied = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings)?;
-            Ok(format!(
-                "Профиль сохранён и служба Zapret перезапущена со стратегией [{applied}]."
-            ))
-        } else {
-            Ok("Профиль настроек сохранён в zapret_settings.json.".to_string())
+        // The PC system proxy is independent of the `winws.exe` service, so it is applied even
+        // when the user only saves settings without restarting Zapret.
+        let mut pc_proxy_msg = None;
+        if let Some(enabled) = pc_proxy_enabled {
+            if enabled != crate::system_proxy::is_enabled(&base_dir) {
+                pc_proxy_msg = Some(crate::system_proxy::set_enabled(
+                    &base_dir,
+                    proxy_port,
+                    enabled,
+                )?);
+                // A PAC that outlives the bridge makes the PC look offline after a reboot, so
+                // turning the PC proxy on also guarantees the bridge comes back automatically.
+                if enabled
+                    && cfg!(windows)
+                    && crate::menu::is_admin()
+                    && !crate::menu::is_startup_enabled()
+                    && crate::menu::cmd_startup(true, &base_dir)
+                {
+                    pc_proxy_msg = Some(format!(
+                        "{} Автозапуск включён: после перезагрузки шлюз и PAC поднимутся сами.",
+                        pc_proxy_msg.unwrap_or_default()
+                    ));
+                }
+            }
         }
+        let mut message = if apply_service {
+            let applied = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings)?;
+            format!("Профиль сохранён и служба Zapret перезапущена со стратегией [{applied}].")
+        } else {
+            "Профиль настроек сохранён в zapret_settings.json.".to_string()
+        };
+        if let Some(extra) = pc_proxy_msg {
+            message.push(' ');
+            message.push_str(&extra);
+        }
+        Ok(message)
     })
     .await;
 
@@ -1004,6 +1264,16 @@ async fn zapret_tools_post_handler(
                 crate::zapret_ctl::enable_tcp_timestamps()?;
                 Ok("Глобальные метки TCP Timestamps успешно включены.".to_string())
             }
+            "open_firewall" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                if crate::menu::cmd_firewall() {
+                    Ok("Порты 8080/1080/1443 открыты для локальной сети (частный и общедоступный профиль).".to_string())
+                } else {
+                    Err("Не удалось добавить правила брандмауэра.".to_string())
+                }
+            }
             "stop_service" => {
                 if !cfg!(windows) || !crate::menu::is_admin() {
                     return Err("Требуются ОС Windows и права Администратора.".to_string());
@@ -1012,6 +1282,32 @@ async fn zapret_tools_post_handler(
                     Ok("Служба Zapret остановлена.".to_string())
                 } else {
                     Err("Не удалось остановить службу Zapret.".to_string())
+                }
+            }
+            "install_update" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                crate::updater::install_from_zip_or_find(&base_dir, None)?;
+                Ok(
+                    "Установщик запущен в отдельном окне: шлюз будет остановлен, файлы заменены, \
+                     после чего новая версия стартует сама."
+                        .to_string(),
+                )
+            }
+            "enable_autostart" => {
+                if !cfg!(windows) || !crate::menu::is_admin() {
+                    return Err("Требуются ОС Windows и права Администратора.".to_string());
+                }
+                if crate::menu::cmd_startup(true, &base_dir) {
+                    // Recreating the task fixes a task whose action failed at the last logon.
+                    Ok(
+                        "Автозапуск включён: шлюз будет стартовать вместе с Windows. \
+                         Перезагрузитесь, чтобы проверить."
+                            .to_string(),
+                    )
+                } else {
+                    Err("Не удалось создать задачу автозапуска в Планировщике Windows.".to_string())
                 }
             }
             "sync_rules" => {
@@ -1101,7 +1397,8 @@ async fn rules_add_handler(
             ok: true,
             domain,
             mode: mode_label,
-            message: "Правило сохранено и применено".to_string(),
+            message: "Правило сохранено и применено. Поддомены этого сайта и адреса, на которые                       они ведут (превью, плеер, CDN), теперь тоже идут через шлюз — перезагрузите                       страницу с очисткой кэша (Ctrl+F5)."
+                .to_string(),
         })
         .into_response(),
         Err(msg) => (
@@ -1517,6 +1814,101 @@ mod tests {
         assert!(script.contains("PROXY 192.168.1.150:8080; DIRECT"));
     }
 
+    #[test]
+    fn ios_gets_an_installable_profile_not_a_download() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15".parse().unwrap(),
+        );
+        assert!(mobileconfig_disposition(&headers, "p.mobileconfig").starts_with("inline"));
+        headers.insert("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)".parse().unwrap());
+        assert!(mobileconfig_disposition(&headers, "p.mobileconfig").starts_with("attachment"));
+        // A browser that sends no user agent still gets the file rather than an error.
+        assert!(mobileconfig_disposition(&HeaderMap::new(), "p.mobileconfig").starts_with("attachment"));
+    }
+
+    #[tokio::test]
+    async fn iphone_profile_link_offers_an_install_page() {
+        let metrics = Arc::new(ProxyMetrics::new());
+        let config = WebConfig::default_with_port(8080);
+        let router = create_web_router(metrics, config);
+
+        // Plain link: instructions plus the install button, instead of a bare file download.
+        let req = Request::builder()
+            .uri("/iphone.mobileconfig")
+            .header("host", "192.168.1.150:8080")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let page = String::from_utf8(body.to_vec()).unwrap();
+        // The form posts to the same endpoint with download=1 and the network name.
+        assert!(page.contains("action=\"http://192.168.1.150:8080/iphone.mobileconfig\""));
+        assert!(page.contains("name=\"download\" value=\"1\""));
+        // The PAC address is the way that works on an unsupervised iPhone, so it must be on the page.
+        assert!(page.contains("http://192.168.1.150:8080/proxy.pac"));
+        // A Wi-Fi payload without a network name is rejected by iOS, so the page asks for it.
+        assert!(page.contains("name=\"ssid\""));
+        assert!(page.contains("required"));
+
+        // The button itself returns the profile, inline for an iPhone.
+        let req = Request::builder()
+            .uri("/iphone.mobileconfig?download=1")
+            .header("host", "192.168.1.150:8080")
+            .header(
+                "user-agent",
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)",
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/x-apple-aspen-config"
+        );
+        assert!(resp
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline"));
+    }
+
+    #[tokio::test]
+    async fn profile_takes_the_wi_fi_name_from_the_link() {
+        let metrics = Arc::new(ProxyMetrics::new());
+        let config = WebConfig::default_with_port(8080);
+        let router = create_web_router(metrics, config);
+
+        let req = Request::builder()
+            .uri("/iphone.mobileconfig?download=1&ssid=Home%20Net&pw=pa+ss")
+            .header("host", "192.168.1.150:8080")
+            .header("user-agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4)")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let profile = String::from_utf8(body.to_vec()).unwrap();
+        assert!(profile.contains("<string>Home Net</string>"));
+        assert!(profile.contains("<string>pa ss</string>"));
+        assert!(profile.contains("<key>SSID_STR</key>"));
+        assert!(profile.contains("<key>ProxyPACURL</key>"));
+        assert!(profile.contains("http://192.168.1.150:8080/proxy.pac"));
+        // Never the supervised-only payload: it fails to install on a personal iPhone.
+        assert!(!profile.contains("com.apple.proxy.http.global"));
+    }
+
     #[tokio::test]
     async fn test_create_web_router_mobileconfig() {
         let metrics = Arc::new(ProxyMetrics::new());
@@ -1853,6 +2245,19 @@ mod tests {
         let body = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["settings"]["hostlist_auto_enabled"], true);
+        // The PC PAC proxy is reported separately from the winws settings: the dashboard needs
+        // both the persisted flag and whether Windows actually applies it.
+        assert_eq!(json["pc_proxy_enabled"], false);
+        assert_eq!(
+            json["pc_proxy_pac_url"],
+            format!("http://127.0.0.1:{}/proxy.pac", 8080)
+        );
+        assert!(json["pc_proxy_active"].is_boolean());
+        // The LAN URL is what phones/TVs must use; the PC itself stays on loopback.
+        assert_eq!(
+            json["pc_proxy_lan_url"],
+            "http://192.168.1.2:8080/proxy.pac"
+        );
 
         // Explicit opt-out is persisted and reflected on reload.
         let post_off = Request::builder()

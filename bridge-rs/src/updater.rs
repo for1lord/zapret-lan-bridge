@@ -19,6 +19,9 @@ pub const REPO_OWNER: &str = "for1lord";
 pub const REPO_NAME: &str = "zapret-lan-bridge";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Prefix of every packaged archive; the version follows it (`zapret-lan-bridge-v1.40.zip`).
+pub const RELEASE_ZIP_PREFIX: &str = "zapret-lan-bridge-";
+
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -642,6 +645,19 @@ fn preserve_user_state_in_stage(base_dir: &Path, stage_root: &Path) {
         let _ = std::fs::copy(&secret, stage_root.join("tg_secret.txt"));
     }
 
+    // The PC PAC switch must survive the update: the installer copies the staged tree over the
+    // installed one, so a missing flag would silently disable the PC proxy after upgrading.
+    for fname in [
+        crate::system_proxy::FLAG_FILE,
+        crate::zapret_ctl::RUNTIME_IPSET_FILENAME,
+        crate::zapret_ctl::RUNTIME_GOOGLE_NARROW_FILENAME,
+    ] {
+        let cur = base_dir.join(fname);
+        if cur.is_file() {
+            let _ = std::fs::copy(&cur, stage_root.join(fname));
+        }
+    }
+
     let settings = base_dir.join(crate::zapret_ctl::SETTINGS_FILENAME);
     if settings.is_file() {
         let _ = std::fs::copy(
@@ -674,6 +690,7 @@ pub fn build_update_batch_script(
     strategy: Option<&str>,
     was_running: bool,
     version_label: &str,
+    delete_zip: bool,
 ) -> String {
     let batch_path = |path: &Path| {
         path.to_string_lossy()
@@ -685,14 +702,19 @@ pub fn build_update_batch_script(
     let zip_s = batch_path(zip_path);
     let stage_base_s = batch_path(stage_base);
 
-    let startup_line = if had_startup {
-        format!(
-            "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
-             \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
-        )
+    // Always re-register the task: an updated install that stops autostarting looks broken, and a
+    // PC PAC left enabled would point at a bridge that never comes back after a reboot.
+    let _ = had_startup;
+    // A user-supplied archive (`--install-zip`) belongs to the user; only self-update deletes it.
+    let zip_cleanup_line = if delete_zip {
+        format!("del /f /q \"{zip_s}\" >nul 2>&1\r\n")
     } else {
         String::new()
     };
+    let startup_line = format!(
+        "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
+         \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
+    );
 
     let strategy_line = if let Some(strat) = strategy.filter(|s| !s.trim().is_empty()) {
         format!(
@@ -727,26 +749,48 @@ pub fn build_update_batch_script(
          echo [*] Корректная остановка службы Zapret и шлюза...\r\n\
          set \"OLD_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%OLD_EXE%\" set \"OLD_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
-         \"%OLD_EXE%\" --startup-disable || goto :update_failed\r\n\
+         rem A failed disable must not abort the file swap: the task is re-registered after it.\r\n\
+         \"%OLD_EXE%\" --startup-disable\r\n\
          \"%OLD_EXE%\" --stop-service || goto :update_failed\r\n\
          sc stop WinDivert >nul 2>&1\r\n\
          sc stop WinDivert14 >nul 2>&1\r\n\
          \"%OLD_EXE%\" --stop || goto :update_failed\r\n\
          \"%OLD_EXE%\" --stop-update-processes || goto :update_failed\r\n\
          echo [*] Копирование файлов новой версии...\r\n\
-         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:3 /W:2 /FP /NP\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:20 /W:1 /FP /NP\r\n\
+         if errorlevel 8 call :swap_running_exe\r\n\
          if errorlevel 8 goto :update_failed\r\n\
          set \"NEW_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%NEW_EXE%\" set \"NEW_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
          {strategy_line}\
          {startup_line}\
          {start_line}\
-         del /f /q \"{zip_s}\" >nul 2>&1\r\n\
+         timeout /t 3 >nul\r\n\
+         del /f /q \"{target_s}\\bin\\ZapretTVBridge_old.exe\" >nul 2>&1\r\n\
+         {zip_cleanup_line}\
+\
          rmdir /s /q \"{stage_base_s}\" >nul 2>&1\r\n\
          echo.\r\n\
          echo [+] Программа успешно обновлена до версии {version_label}!\r\n\
          timeout /t 3 >nul\r\n\
          del /f /q \"%~f0\" >nul 2>&1\r\n\
+         exit /b 0\r\n\
+         :swap_running_exe\r\n\
+         rem A still-mapped copy keeps bin\\ZapretTVBridge.exe locked for writing. Windows allows\
+         rem renaming a running image, so move it aside and retry. The renamed file is removed by\
+         rem the success path once the new build has started.\
+         echo [!] Файл bin\\ZapretTVBridge.exe занят, применяем отложенную замену...\r\n\
+         if exist \"{target_s}\\bin\\ZapretTVBridge.exe\" move /y \"{target_s}\\bin\\ZapretTVBridge.exe\" \"{target_s}\\bin\\ZapretTVBridge_old.exe\" >nul 2>&1\r\n\
+         timeout /t 3 /nobreak >nul\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:20 /W:1 /FP /NP\r\n\
+         if not errorlevel 8 exit /b 0\r\n\
+         rem Last resort: the renamed copy is still mapped inside the bin folder of this install.\r\n\
+         for %%F in (\"{target_s}\\bin\\ZapretTVBridge.exe\" \"{target_s}\\bin\\ZapretTVBridge_old.exe\") do (\r\n\
+           \"%SystemRoot%\\System32\\taskkill.exe\" /f /t /fi \"IMAGENAME eq %%~nxF\" >nul 2>&1\r\n\
+         )\r\n\
+         timeout /t 3 /nobreak >nul\r\n\
+         \"%SystemRoot%\\System32\\robocopy.exe\" \"{stage_s}\" \"{target_s}\" /E /IS /IT /XJ /R:20 /W:1 /FP /NP\r\n\
+         if errorlevel 8 exit /b 8\r\n\
          exit /b 0\r\n\
          :update_failed\r\n\
          echo [!] Обновление не завершено. Проверьте ошибки выше. Архив и распакованные файлы сохранены.\r\n\
@@ -755,6 +799,170 @@ pub fn build_update_batch_script(
          pause\r\n\
          exit /b 1\r\n"
     )
+}
+
+/// Directories that are searched for a downloaded release archive.
+///
+/// Every install lives in a different folder (`Desktop`, `D:\Programs`, ...), so nothing here may
+/// be hardcoded: the search derives from the current install, the running executable and the
+/// user's shell folders.
+fn release_zip_search_dirs(base_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![base_dir.to_path_buf()];
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+            if let Some(grand) = parent.parent() {
+                dirs.push(grand.to_path_buf());
+            }
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(&profile).join("Downloads"));
+        dirs.push(PathBuf::from(&profile).join("Desktop"));
+        dirs.push(PathBuf::from(&profile).join("Documents"));
+        dirs.push(PathBuf::from(&profile));
+    }
+    if let Ok(temp) = std::env::var("TEMP") {
+        dirs.push(PathBuf::from(temp));
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs.dedup();
+    dirs
+}
+
+/// Picks the newest `zapret-lan-bridge-v*.zip` among [`release_zip_search_dirs`].
+///
+/// `min_version` filters out archives that are not newer than the running build, so a stale
+/// download left on disk can never be reinstalled by accident.
+pub fn find_release_zip(base_dir: &Path, min_version: Option<&str>) -> Option<PathBuf> {
+    let mut best: Option<(PathBuf, u64, std::time::SystemTime)> = None;
+    for dir in release_zip_search_dirs(base_dir) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !name.starts_with(RELEASE_ZIP_PREFIX) || !name.ends_with(".zip") {
+                continue;
+            }
+            let version = name
+                .trim_start_matches(RELEASE_ZIP_PREFIX)
+                .trim_start_matches('v')
+                .trim_end_matches(".zip");
+            if let Some(current) = min_version {
+                if !is_newer_version(current, version) {
+                    continue;
+                }
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let size = meta.len();
+            let time = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let better = match best.as_ref() {
+                None => true,
+                Some((_, best_size, best_time)) => {
+                    size > *best_size || (size == *best_size && time > *best_time)
+                }
+            };
+            if better {
+                best = Some((path, size, time));
+            }
+        }
+    }
+    best.map(|(path, _, _)| path)
+}
+
+/// Installs a release ZIP that the user already downloaded (`--install-zip`).
+///
+/// Unpacking the archive over the installed folder in Explorer fails whenever the bridge is
+/// running: `bin\ZapretTVBridge.exe` is memory-mapped, so Windows refuses to replace the `bin`
+/// directory and shows "Нет доступа к целевой папке". This reuses the same detached installer as
+/// the self-update, which stops everything first, swaps the files, and restarts the bridge.
+pub fn install_from_zip(base_dir: &Path, zip_path: &Path) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Установка из ZIP доступна только в Windows".into());
+    }
+    if !zip_path.is_file() {
+        return Err(format!("Архив не найден: {}", zip_path.display()));
+    }
+
+    let temp_dir = protected_update_dir()?;
+    let stage_base = temp_dir.join("package");
+    let stage_root = extract_zip_to_dir(zip_path, &stage_base)?;
+    preserve_user_state_in_stage(base_dir, &stage_root);
+
+    let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
+    let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
+    let strategy_to_apply = if !active_strategy.is_empty()
+        && active_strategy
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b))
+    {
+        Some(active_strategy)
+    } else {
+        None
+    };
+
+    let cmd_content = build_update_batch_script(
+        &stage_root,
+        base_dir,
+        zip_path,
+        &stage_base,
+        crate::menu::is_startup_enabled(),
+        strategy_to_apply.as_deref(),
+        bridge_running || zapret_running,
+        "из ZIP",
+        false,
+    );
+    let script_path = temp_dir.join("apply.cmd");
+    std::fs::write(&script_path, cmd_content.as_bytes())
+        .map_err(|e| format!("Не удалось записать сценарий установки: {e}"))?;
+
+    println!("[*] Запуск установки из ZIP и замена задач Планировщика...");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+        Command::new("cmd.exe")
+            .args(["/d", "/c"])
+            .arg(&script_path)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Installs a local release archive without asking the user for a path.
+///
+/// With `None` the newest matching archive newer than the running build is searched for in the
+/// install folder, the shell folders (`Downloads`, `Desktop`, `Documents`) and the temp folder.
+/// This keeps `--install-zip` usable on any machine, whatever drive or user profile it lives in.
+pub fn install_from_zip_or_find(base_dir: &Path, zip_path: Option<&Path>) -> Result<(), String> {
+    let path = match zip_path {
+        Some(path) if path.is_file() => path.to_path_buf(),
+        Some(path) => return Err(format!("Архив не найден: {}", path.display())),
+        None => find_release_zip(base_dir, Some(CURRENT_VERSION)).ok_or_else(|| {
+            format!(
+                "Не найден архив {RELEASE_ZIP_PREFIX}v*.zip новее текущей версии v{CURRENT_VERSION}. \
+                 Скачайте архив из раздела Releases или укажите путь: --install-zip <путь к ZIP>"
+            )
+        })?,
+    };
+    println!("[+] Найден архив обновления: {}", path.display());
+    install_from_zip(base_dir, &path)
 }
 
 /// Performs interactive or CLI self-update to `release`, replacing legacy scheduled tasks cleanly.
@@ -813,6 +1021,7 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         strategy_to_apply.as_deref(),
         bridge_running || zapret_running,
         &format!("v{}", release.version),
+        true,
     );
 
     let script_path = temp_dir.join("apply.cmd");
@@ -938,17 +1147,54 @@ mod tests {
             Some("general (ALT12)"),
             true,
             "v1.20",
+            true,
         );
         assert!(script.contains("--stop-service || goto :update_failed"));
         assert!(script.contains("--stop || goto :update_failed"));
-        assert!(script.contains("--startup-disable || goto :update_failed"));
-        assert!(!script.contains("taskkill"));
+        // `--startup-disable` is best effort: a failure there must not abort the file swap.
+        assert!(script.contains("--startup-disable"));
+        assert!(!script.contains("--startup-disable || goto :update_failed"));
+        // The binary swap must survive a still-running copy of the old build.
+        assert!(script.contains("call :swap_running_exe"));
+        assert!(script.contains(":swap_running_exe\r\n"));
+        assert!(script.contains("move /y"));
+        // Scoped kills only: a global `taskkill /im` would hit other installations.
+        assert!(script.contains("/fi \"IMAGENAME eq"));
+        assert!(!script.contains("/f /t /im ZapretTVBridge.exe"));
         assert!(script.contains("--install-strategy \"general (ALT12)\" || goto :update_failed"));
         assert!(script.contains("--startup-enable || goto :update_failed"));
         assert!(script.contains("--start || goto :update_failed"));
         assert!(script.contains("--stop-update-processes || goto :update_failed"));
-        assert!(script.contains("/E /IS /IT /XJ /R:3 /W:2 /FP /NP"));
+        assert!(script.contains("/E /IS /IT /XJ /R:20 /W:1 /FP /NP"));
         assert!(script.contains("if errorlevel 8 goto :update_failed"));
+        // Autostart is re-registered even when the previous install had it disabled.
+        let without_startup = build_update_batch_script(
+            Path::new("C:\\stage"),
+            Path::new("C:\\target"),
+            Path::new("C:\\tmp\\release.zip"),
+            Path::new("C:\\tmp"),
+            false,
+            None,
+            false,
+            "v1.39.2",
+            true,
+        );
+        assert!(without_startup.contains("--startup-enable"));
+        // Self-update removes its own download; a user-supplied archive must be kept.
+        assert!(script.contains("del /f /q"));
+        let from_zip = build_update_batch_script(
+            Path::new(r"C:\stage"),
+            Path::new(r"C:\target"),
+            Path::new(r"C:\Users\me\Downloads\zapret-lan-bridge-v1.39.3.zip"),
+            Path::new(r"C:\tmp"),
+            true,
+            None,
+            false,
+            "из ZIP",
+            false,
+        );
+        // The user's own archive must not be deleted by the installer.
+        assert!(!from_zip.contains("Downloads"));
         assert!(script.contains(":update_failed\r\n"));
         assert!(
             script.find("--stop-service").unwrap()
@@ -957,6 +1203,30 @@ mod tests {
         assert!(
             script.find("--stop-update-processes").unwrap() < script.find("robocopy.exe").unwrap()
         );
+    }
+
+    #[test]
+    fn release_zip_discovery_ignores_stale_and_foreign_archives() {
+        let dir = std::env::temp_dir().join(format!("ztb_findzip_{:016x}", rand::random::<u64>()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Nothing yet: the search must not invent a path.
+        assert!(find_release_zip(&dir, None).is_none());
+
+        std::fs::write(dir.join("zapret-lan-bridge-v1.38.zip"), b"old").unwrap();
+        std::fs::write(dir.join("unrelated-v9.99.zip"), b"x").unwrap();
+        let found = find_release_zip(&dir, Some("1.37.0")).expect("newer archive");
+        assert_eq!(found.file_name().unwrap(), "zapret-lan-bridge-v1.38.zip");
+
+        // A stale archive must be filtered out when a minimum version is required.
+        assert!(find_release_zip(&dir, Some("1.40.0")).is_none());
+
+        std::fs::write(dir.join("zapret-lan-bridge-v1.41.zip"), b"newer-build").unwrap();
+        let newest = find_release_zip(&dir, Some("1.37.0")).expect("newest archive");
+        assert_eq!(newest.file_name().unwrap(), "zapret-lan-bridge-v1.41.zip");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

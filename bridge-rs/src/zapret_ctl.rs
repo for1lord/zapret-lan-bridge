@@ -81,6 +81,11 @@ pub struct ZapretSettings {
     pub youtube_ws_enabled: bool,
     pub google_narrow_mode: bool,
     pub hostlist_auto_enabled: bool,
+    /// Collect per-device request statistics shown in the panel ("Запросы устройств").
+    ///
+    /// Off by default: it costs a lock and a map update on every single proxied request, which is
+    /// wasted work on a gateway that only needs to forward bytes.
+    pub domain_tracking_enabled: bool,
 }
 
 impl Default for ZapretSettings {
@@ -94,6 +99,7 @@ impl Default for ZapretSettings {
             youtube_ws_enabled: false,
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
+            domain_tracking_enabled: false,
         }
     }
 }
@@ -351,11 +357,20 @@ pub fn build_strategy_args_with_settings(
 ///    "unknown host that may be blocked" case — so existing behaviour is untouched.
 ///
 /// The profile watches `lists/list-general-user.txt` (`--hostlist` + `--hostlist-auto` on the same
-/// file, like upstream `<HOSTLIST>` mode) and desynchronises hosts as soon as they are learned with
-/// the same proven `fake,multidisorder` trick the presets use. Fake payloads are inherited from the
-/// previous profile by `winws.exe` itself, so they stay valid `bin\*.bin` files of this package and
-/// no extra file filter is needed here. `list-exclude*.txt` / `ipset-exclude*.txt` are honoured,
-/// and UDP traffic is not touched.
+/// file, like upstream `<HOSTLIST>` mode) and desynchronises hosts as soon as they are learned.
+/// Fake payloads are inherited from the previous profile by `winws.exe` itself, so they stay valid
+/// `bin\\*.bin` files of this package and no extra file filter is needed here.
+/// `list-exclude*.txt` / `ipset-exclude*.txt` are honoured, and UDP traffic is not touched.
+///
+/// Two deliberate choices keep auto-detection from breaking a site that already works:
+///  * the desync is a plain `multisplit` with `--dpi-desync-split-pos=1` — the same trick the
+///    working preset profiles use. The earlier `fake,multidisorder` + `midsld` + `badseq` +
+///    `repeats=6` chain is far more aggressive: it corrupts subdomains that used to answer
+///    normally, so a page kept loading its HTML while every image/CDN host stalled;
+///  * `--filter-tcp=80,443,8443` also covers the alternate HTTPS ports sites use for assets.
+///
+/// The observer is a last-resort fallback, so the fail threshold is raised to 5 in a 120 s window:
+/// one flaky CDN host no longer means "the domain is blocked".
 pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
     if args.contains("--hostlist-auto=") {
         return args.to_string();
@@ -363,10 +378,10 @@ pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
 
     let lists_str = format!("{}\\", lists_dir.to_string_lossy().trim_end_matches('\\'));
     let user_list = format!("{lists_str}list-general-user.txt");
-    let mut extra = format!("--filter-tcp=80,443 --hostlist=\"{user_list}\"");
+    let mut extra = format!("--filter-tcp=80,443,8443 --hostlist=\"{user_list}\"");
     extra.push_str(&format!(" --hostlist-auto=\"{user_list}\""));
-    extra.push_str(" --hostlist-auto-fail-threshold=3");
-    extra.push_str(" --hostlist-auto-fail-time=60");
+    extra.push_str(" --hostlist-auto-fail-threshold=5");
+    extra.push_str(" --hostlist-auto-fail-time=120");
     extra.push_str(" --hostlist-auto-retrans-threshold=3");
     for name in [
         "list-exclude.txt",
@@ -383,10 +398,8 @@ pub fn inject_hostlist_auto_flags(args: &str, lists_dir: &Path) -> String {
             extra.push_str(&format!(" {flag}=\"{lists_str}{name}\""));
         }
     }
-    extra.push_str(" --dpi-desync=fake,multidisorder");
-    extra.push_str(" --dpi-desync-split-pos=1,midsld");
-    extra.push_str(" --dpi-desync-fooling=badseq");
-    extra.push_str(" --dpi-desync-repeats=6");
+    extra.push_str(" --dpi-desync=multisplit");
+    extra.push_str(" --dpi-desync-split-pos=1");
 
     let trimmed = args.trim_end();
     if trimmed.is_empty() {
@@ -603,16 +616,14 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
         return Err("Не удалось запустить службу Zapret. Проверьте драйвер WinDivert.".to_string());
     }
 
-    let started = (0..35).any(|_| {
-        if matches!(win32::service_state("zapret"), Ok(Some(4))) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        false
-    });
-
-    if !started {
-        return Err("Служба Zapret не перешла в состояние RUNNING.".to_string());
+    // The failure this catches matters: with a wrong argument file the service accepts the start and
+    // immediately stops, and then the panel shows a red dot with nothing explaining why.
+    if !win32::service_wait_running("zapret", Duration::from_secs(12))
+        && !win32::is_process_running("winws.exe")
+    {
+        return Err(
+            "Служба Zapret не перешла в состояние RUNNING: winws.exe не запустился с этой стратегией. Проверьте драйвер WinDivert и файл стратегии.".to_string(),
+        );
     }
 
     Ok(selected_name)
@@ -731,6 +742,316 @@ pub struct DiagnosticItem {
     pub title: String,
     pub level: String, // "ok" | "warn" | "error"
     pub detail: String,
+}
+
+/// State of one inbound firewall rule, read as flags instead of localized text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InboundRuleState {
+    pub name: String,
+    pub port: String,
+    pub exists: bool,
+    pub allows_inbound: bool,
+    pub allows_tcp: bool,
+    pub network_private: bool,
+    pub network_public: bool,
+    pub network_domain: bool,
+}
+
+impl InboundRuleState {
+    /// A rule only helps a phone when it allows TCP inbound on at least one LAN profile.
+    pub fn effective(&self) -> bool {
+        self.exists && self.allows_inbound && self.allows_tcp && (self.network_private || self.network_public)
+    }
+
+    fn usable_on_public(&self) -> bool {
+        self.effective() && self.network_public
+    }
+}
+
+/// All states together, so the caller can tell "no rule" from "rule blocked on a public network".
+#[derive(Debug, Clone, Default)]
+pub struct InboundRulesState {
+    pub rules: Vec<InboundRuleState>,
+}
+
+impl InboundRulesState {
+    pub fn all_ok(&self) -> bool {
+        !self.rules.is_empty() && self.rules.iter().all(InboundRuleState::usable_on_public)
+    }
+
+    pub fn any_missing(&self) -> bool {
+        self.rules.iter().filter(|rule| !rule.exists).count() > 0
+    }
+
+    /// Explains the state in terms a user can act on.
+    pub fn describe(&self, pac_url: &str) -> String {
+        if self.rules.is_empty() {
+            return "Правила брандмауэра не проверены.".into();
+        }
+        if self.all_ok() {
+            return format!(
+                "Правила для 8080/1080/1443 есть и действуют для частного и общедоступного профиля. Проверьте с телефона: {pac_url} должен открываться."
+            );
+        }
+        let private_only: Vec<&str> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.effective() && !rule.network_public)
+            .map(|rule| rule.port.as_str())
+            .collect();
+        let missing: Vec<&str> = self
+            .rules
+            .iter()
+            .filter(|rule| !rule.exists)
+            .map(|rule| rule.port.as_str())
+            .collect();
+        if !private_only.is_empty() && missing.is_empty() {
+            return format!(
+                "Правила для портов {} есть, но действуют только для «частной» сети. Если Windows считает Wi-Fi общедоступной, телефон блокируется — нажмите «Открыть порты».",
+                private_only.join(", ")
+            );
+        }
+        if !missing.is_empty() {
+            return format!(
+                "Нет правил брандмауэра для портов {}. Нажмите «Открыть порты» (или ZapretTVBridge.exe --firewall), иначе телефон не увидит шлюз.",
+                missing.join(", ")
+            );
+        }
+        "Правила брандмауэра есть, но не пропускают входящие TCP-подключения. Пересоздайте их: «Открыть порты».".into()
+    }
+}
+
+/// Parses `netsh advfirewall firewall show rule name=... verbose` output.
+///
+/// The output is localized, so the parser keys on the VALUE ("Inbound", "Allow", "TCP",
+/// "Private") rather than on the field names. Reading only for the words "Public" or
+/// "Общедоступ" - as an earlier version did - mixes up profiles and produces false alarms.
+pub fn parse_inbound_rule(output: &str, name: &str, port: &str) -> InboundRuleState {
+    let _ = port;
+    let mut state = InboundRuleState {
+        name: name.to_string(),
+        port: port.to_string(),
+        ..Default::default()
+    };
+    for line in output.lines() {
+        let Some((_, value)) = line.split_once(':') else {
+            continue;
+        };
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.eq_ignore_ascii_case("inbound") || token == "Входящее" {
+                state.allows_inbound = true;
+            } else if token.eq_ignore_ascii_case("allow") || token == "Разрешить" {
+                // netsh prints "Allow" alone or together with the profiles.
+                state.allows_inbound = true;
+            } else if token.eq_ignore_ascii_case("tcp") {
+                state.allows_tcp = true;
+            } else if token.eq_ignore_ascii_case("yes") || token == "Да" {
+                state.exists = true;
+            } else if token.eq_ignore_ascii_case("private") || token == "Частный" {
+                state.network_private = true;
+            } else if token.eq_ignore_ascii_case("public") || token == "Общедоступный" {
+                state.network_public = true;
+            } else if token.eq_ignore_ascii_case("domain") || token == "Домен" {
+                state.network_domain = true;
+            }
+        }
+    }
+    // Presence is proven by the flags netsh prints for a real rule ("Enabled: Yes", profiles);
+    // the error text for a missing rule also contains the rule name and port, so the port must
+    // never be used as evidence.
+    if state.network_private || state.network_public || state.network_domain {
+        state.exists = true;
+    }
+    state
+}
+
+/// Reads the three gateway rules from the firewall.
+pub fn inspect_inbound_rules() -> InboundRulesState {
+    let mut rules = Vec::new();
+    for (name, port) in [
+        ("Zapret TV Bridge (8080)", "8080"),
+        ("Zapret TV Bridge SOCKS5 (1080)", "1080"),
+        ("Zapret TV Bridge Telegram (1443)", "1443"),
+    ] {
+        let mut cmd = Command::new("netsh");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let out = cmd
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={name}"),
+                "verbose",
+            ])
+            .output();
+        let text = out
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        rules.push(parse_inbound_rule(&text, name, port));
+    }
+    InboundRulesState { rules }
+}
+
+/// Builds an Apple `.mobileconfig` that makes iOS use the gateway PAC.
+///
+/// The natural payload for "everything through our proxy" is `com.apple.proxy.http.global`, but
+/// Apple allows it **only on supervised devices**: on a phone bought at a shop the install fails with
+/// "этот профиль может быть установлен только на контролируемое устройство". A Wi-Fi payload, on
+/// the other hand, installs by hand on any device, so it carries the per-network proxy (PAC URL)
+/// and, when the user gives them, the Wi-Fi name and password.
+pub fn apple_wifi_proxy_profile(
+    pac_url: &str,
+    wifi_ssid: Option<&str>,
+    wifi_password: Option<&str>,
+) -> String {
+    let escaped = |value: &str| {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let pac_url = escaped(pac_url);
+    let password = wifi_password.map(escaped).unwrap_or_default();
+    // `SSID_STR` is what makes the payload a network: without it iOS refuses the profile (an
+    // `DomainName` is the only substitute and it does not describe a home network). `Any` matches
+    // WPA/WPA2/WPA3 without pinning a cipher, and the password is only there so the profile can
+    // join the network by itself.
+    let ssid = ssid_for_profile(wifi_ssid);
+    let password_keys = if password.is_empty() {
+        String::new()
+    } else {
+        format!("            <key>Password</key>\n            <string>{password}</string>\n")
+    };
+    let wifi_keys = format!(
+        r#"            <key>AutoJoin</key>
+            <true/>
+            <key>EncryptionType</key>
+            <string>Any</string>
+{password_keys}            <key>ProxyType</key>
+            <string>Auto</string>
+            <key>ProxyPACURL</key>
+            <string>{pac_url}</string>
+            <key>ProxyPACFallbackAllowed</key>
+            <true/>
+            <key>SSID_STR</key>
+            <string>{ssid}</string>
+"#
+    );
+    let (root_uuid, root_identifier) = profile_identity(&pac_url);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+{wifi_keys}            <key>PayloadDescription</key>
+            <string>Настройки Wi-Fi с автоматическим прокси {pac_url}</string>
+            <key>PayloadDisplayName</key>
+            <string>Zapret LAN Bridge — прокси в Wi-Fi</string>
+            <key>PayloadIdentifier</key>
+            <string>{root_identifier}.wifi</string>
+            <key>PayloadType</key>
+            <string>com.apple.wifi.managed</string>
+            <key>PayloadUUID</key>
+            <string>{root_uuid}</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+        </dict>
+    </array>
+    <key>PayloadDescription</key>
+    <string>Прописывает в настройки Wi-Fi автоматический прокси через шлюз. Работает на обычном iPhone, без управления устройством.</string>
+    <key>PayloadDisplayName</key>
+    <string>Zapret LAN Bridge (PAC {pac_url})</string>
+    <key>PayloadIdentifier</key>
+    <string>{root_identifier}</string>
+    <key>PayloadOrganization</key>
+    <string>Zapret LAN Bridge</string>
+    <key>PayloadRemovalDisallowed</key>
+    <false/>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>{root_uuid}</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The Wi-Fi network this machine is connected to, if any (`netsh wlan show interfaces`).
+///
+/// Used as the default name for an iOS profile: the gateway is usually on the same Wi-Fi the phone
+/// uses, so the profile can be valid even before the user types anything.
+pub fn current_wifi_ssid() -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut cmd = Command::new("netsh");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.args(["wlan", "show", "interfaces"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        // Localised Windows: "SSID" (English) or "SSID" again in the Russian build, but the field
+        // name never starts with "BSSID", which describes the access point instead.
+        let trimmed = line.trim();
+        let lower = trimmed.to_lowercase();
+        if lower.starts_with("bssid") {
+            continue;
+        }
+        if let Some((_, value)) = trimmed.split_once(':') {
+            if lower.starts_with("ssid") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The network name a profile must carry to be valid.
+///
+/// iOS rejects a Wi-Fi payload without `SSID_STR`, so a blank value would produce a file that fails
+/// during install. Callers must have a name; when they do not, the gateway's own Wi-Fi network is
+/// the best guess available on the machine that serves the profile.
+fn ssid_for_profile(ssid: Option<&str>) -> String {
+    let name = ssid.map(str::trim).filter(|value| !value.is_empty());
+    let name = name
+        .map(str::to_string)
+        .or_else(current_wifi_ssid)
+        .unwrap_or_else(|| "Wi-Fi".to_string());
+    name.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Deterministic profile identity (UUID v4 shaped), so reinstalling **updates** the profile instead
+/// of adding a second one that fights with the first.
+fn profile_identity(seed: &str) -> (String, String) {
+    let digest = Sha256::digest(seed.as_bytes());
+    let hexed = hex::encode(&digest[..16]);
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &hexed[0..8],
+        &hexed[8..12],
+        &hexed[12..16],
+        &hexed[16..20],
+        &hexed[20..32]
+    );
+    (uuid, format!("lan.zapret.bridge.wifi.{}", &hexed[16..28]))
 }
 
 /// Runs non-destructive system & conflict diagnostics inspired by Flowseal `service.bat` (up to `2.0.0`).
@@ -893,6 +1214,75 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         }
     }
 
+    // 8. What a LAN device actually gets: the PAC must be reachable and the proxy must connect.
+    let lan_ip = crate::pac::get_local_ip();
+    let pac_url = format!("http://{lan_ip}:8080/proxy.pac");
+    let pac_ok = TcpStream::connect_timeout(
+        &format!("{lan_ip}:8080")
+            .parse()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([192, 168, 0, 1], 8080))),
+        Duration::from_millis(1200),
+    )
+    .is_ok();
+    // Firewall: a phone on an "Общедоступная" network cannot reach the gateway at all, which is
+    // what "auto and manual both fail" looks like.
+    let rules = inspect_inbound_rules();
+    items.push(DiagnosticItem {
+        id: "lan_firewall".into(),
+        title: "Доступ с телефона и телевизора".into(),
+        level: if rules.all_ok() {
+            "ok".into()
+        } else if rules.any_missing() {
+            "error".into()
+        } else {
+            "warn".into()
+        },
+        detail: rules.describe(&pac_url),
+    });
+    items.push(DiagnosticItem {
+        id: "lan_network".into(),
+        title: "Сеть, к которой подключён ПК".into(),
+        level: "ok".into(),
+        detail: format!(
+            "Локальный адрес: {lan_ip}. Телефон должен быть в той же сети (тот же Wi-Fi), тогда шлюз виден по адресу {pac_url}. На iPhone прокси включается только вручную: Настройки → Wi-Fi → ⓘ у сети → «Настройка прокси» → «Автоматически» → {pac_url}. Профиль с сайта шлюза помогает, но Apple разрешает глобальный прокси только на управляемых устройствах."
+        ),
+    });
+    items.push(DiagnosticItem {
+        id: "lan_pac".into(),
+        title: "PAC для телефона и телевизора".into(),
+        level: if pac_ok { "ok".into() } else { "error".into() },
+        detail: if pac_ok {
+            format!(
+                "Шлюз отвечает на LAN-адресе, PAC доступен по {pac_url}. Если телефон его не получает, проверьте, что он в той же сети и не в режиме «только мобильные данные»."
+            )
+        } else {
+            format!(
+                "Порт 8080 не отвечает на {lan_ip}. Проверьте правило брандмауэра для частной сети: без него телефон не получит PAC и не сможет ходить через шлюз."
+            )
+        },
+    });
+
+    // 9. Autostart: without it the bridge (and an enabled PC PAC) disappears after a reboot.
+    let autostart = menu::is_startup_enabled();
+    items.push(DiagnosticItem {
+        id: "autostart".into(),
+        title: "Автозапуск при входе в Windows".into(),
+        level: if autostart { "ok".into() } else { "warn".into() },
+        detail: if autostart {
+            match menu::startup_task_last_result() {
+                Some((0 | 267008, when)) => format!(
+                    "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически. Последний запуск: {when} — успешно."
+                ),
+                Some((code, when)) => format!(
+                    "Задача Zapret_TV_Bridge есть, но последний запуск ({when}) завершился кодом {code}. Нажмите «Включить автозапуск», чтобы пересоздать задачу, и перезагрузитесь."
+                ),
+                None => "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически.".into(),
+            }
+        } else {
+            "Автозапуск не настроен: после перезагрузки шлюз не поднимется сам, и локальная панель, PAC и прокси на 8080 будут недоступны. Нажмите «Включить автозапуск».".into()
+        },
+    });
+
     items
 }
 
@@ -975,6 +1365,222 @@ fn probe_tcp_ip(name: &str, ip_s: &str, port: u16) -> ProbeTargetResult {
             status: format!("Timeout / {e}"),
             latency_ms: started.elapsed().as_millis() as u64,
         },
+    }
+}
+
+#[cfg(test)]
+mod firewall_rule_tests {
+    use super::*;
+
+    // Real `netsh advfirewall firewall show rule name="Zapret TV Bridge (8080)" verbose` output,
+    // Russian locale, rule created for the private profile only.
+    const PRIVATE_ONLY: &str = r#"
+Правило:
+----------------------------------------------------------------------
+Имя правила:                          Zapret TV Bridge (8080)
+----------------------------------------------------------------------
+Включено:                             Да
+Направление:                          Входящее
+Профили:                              Частный
+Группирование:                        Нет
+ЛокальныйIP:                          Любой
+УдаленныйIP:                          Локальная подсеть
+Протокол:                             TCP
+Локальныйпорт:                        8080
+---------------------------------------------------------------------
+"#;
+
+    #[test]
+    fn private_only_rule_is_not_reported_as_missing() {
+        // A rule that exists but omits the public profile was reported as "not found", which sent
+        // the user to a page that already had the rule. The port must be read as a state.
+        let state = parse_inbound_rule(PRIVATE_ONLY, "Zapret TV Bridge (8080)", "8080");
+        assert!(state.exists);
+        assert!(state.effective());
+        assert!(!state.network_public);
+        let all = InboundRulesState {
+            rules: vec![state],
+        };
+        assert!(!all.all_ok());
+        assert!(!all.any_missing());
+        let text = all.describe("http://192.168.3.2:8080/proxy.pac");
+        assert!(text.contains("частной"), "unexpected: {text}");
+        assert!(!text.contains("Нет правил"), "unexpected: {text}");
+    }
+
+    #[test]
+    fn both_profiles_are_reported_ok() {
+        let both = PRIVATE_ONLY.replace("Профили:                              Частный", "Профили:                              Частный, Общедоступный");
+        let state = parse_inbound_rule(&both, "Zapret TV Bridge (8080)", "8080");
+        assert!(state.network_private && state.network_public && state.effective());
+        let all = InboundRulesState { rules: vec![state] };
+        assert!(all.all_ok());
+        assert!(!all.any_missing());
+    }
+
+    #[test]
+    fn missing_rule_is_reported_as_missing() {
+        let error = "Правило с указанным именем не найдено: Zapret TV Bridge (8080).";
+        let state = parse_inbound_rule(error, "Zapret TV Bridge (8080)", "8080");
+        assert!(!state.exists);
+        assert!(!state.effective());
+        let all = InboundRulesState { rules: vec![state] };
+        assert!(all.any_missing());
+        assert!(all.describe("http://192.168.3.2:8080/proxy.pac").contains("Нет правил"));
+    }
+}
+
+#[cfg(test)]
+mod apple_profile_tests {
+    use super::*;
+
+    #[test]
+    fn wifi_profile_is_installable_without_supervision() {
+        let profile =
+            apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("Home"), None);
+        // The global HTTP proxy payload is supervised-only: on a personal iPhone the install fails
+        // with "profile can only be installed on a managed device".
+        assert!(!profile.contains("com.apple.proxy.http.global"));
+        assert!(profile.contains("<string>com.apple.wifi.managed</string>"));
+        // `SSID_STR` is mandatory: without it iOS rejects the payload with the SSID_STR error.
+        assert!(profile.contains("<key>SSID_STR</key>"));
+        assert!(profile.contains("<string>Home</string>"));
+        assert!(profile.contains("<key>ProxyPACURL</key>"));
+        assert!(profile.contains("<string>http://192.168.3.2:8080/proxy.pac</string>"));
+        assert!(profile.contains("<string>Any</string>"));
+        // Balanced structure, otherwise iOS silently refuses the profile.
+        assert_eq!(profile.matches("<dict>").count(), profile.matches("</dict>").count());
+        assert_eq!(profile.matches("<array>").count(), profile.matches("</array>").count());
+        assert!(!profile.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn wifi_profile_never_ships_an_empty_network_name() {
+        // A blank name (or a missing one) must still produce a valid payload.
+        for name in [None, Some(""), Some("   ")] {
+            let profile =
+                apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", name, None);
+            let ssid = profile
+                .lines()
+                .skip_while(|line| !line.contains("SSID_STR"))
+                .nth(1)
+                .unwrap()
+                .trim();
+            assert!(ssid.starts_with("<string>"), "{ssid}");
+            assert_ne!(ssid, "<string></string>");
+        }
+    }
+
+    #[test]
+    fn wifi_profile_identity_is_stable() {
+        // Reinstalling must update the existing profile instead of adding a second, conflicting one.
+        let pac = "http://192.168.3.2:8080/proxy.pac";
+        let once = apple_wifi_proxy_profile(pac, Some("Home"), None);
+        assert_eq!(once, apple_wifi_proxy_profile(pac, Some("Home"), None));
+        let uuid_line = once
+            .lines()
+            .skip_while(|line| !line.contains("PayloadUUID"))
+            .nth(1)
+            .unwrap()
+            .trim();
+        assert!(uuid_line.starts_with("<string>"), "{uuid_line}");
+        assert_eq!(uuid_line.matches('-').count(), 4);
+        // A moved gateway is a different profile.
+        assert_ne!(
+            once,
+            apple_wifi_proxy_profile("http://192.168.3.7:8080/proxy.pac", Some("Home"), None)
+        );
+    }
+
+    #[test]
+    fn wifi_profile_escapes_the_network_name() {
+        let profile =
+            apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("A&B<c>"), Some("pw&1"));
+        assert!(profile.contains("<string>A&amp;B&lt;c&gt;</string>"));
+        assert!(profile.contains("<string>pw&amp;1</string>"));
+        // No password, no empty `<string></string>` that iOS could read as a network password.
+        let open = apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("Home"), None);
+        assert!(!open.contains("<key>Password</key>"));
+    }
+}
+
+/// Probes one host the way a LAN device reaches it: through the gateway's HTTP proxy.
+///
+/// The diagnostics run on the gateway itself, where every request works even if the phone is on a
+/// direct connection, so a separate proxy path has to be exercised explicitly - this is what tells
+/// "the site is broken" apart from "the phone is not using the gateway for this host".
+pub fn probe_through_proxy(
+    name: &str,
+    host: &str,
+    proxy_host: &str,
+    proxy_port: u16,
+) -> ProbeTargetResult {
+    let started = Instant::now();
+    let target = format!("{host}:443");
+    let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+    let connect = TcpStream::connect_timeout(
+        &format!("{proxy_host}:{proxy_port}")
+            .parse()
+            .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], proxy_port))),
+        Duration::from_millis(2500),
+    );
+    let mut stream = match connect {
+        Ok(stream) => stream,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("Шлюз недоступен: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(6000)));
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: format!("CONNECT не отправлен: {e}"),
+            latency_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+    let mut buf = [0u8; 512];
+    let n = match stream.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            return ProbeTargetResult {
+                name: name.into(),
+                host: host.into(),
+                ok: false,
+                status: format!("Нет ответа от шлюза: {e}"),
+                latency_ms: started.elapsed().as_millis() as u64,
+            }
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let first_line = head.lines().next().unwrap_or("").trim().to_string();
+    if first_line.contains(" 200") {
+        ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: true,
+            status: "CONNECT 200 — шлюз соединяется".into(),
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
+    } else {
+        ProbeTargetResult {
+            name: name.into(),
+            host: host.into(),
+            ok: false,
+            status: if first_line.is_empty() {
+                "Пустой ответ шлюза".into()
+            } else {
+                first_line
+            },
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
     }
 }
 
@@ -1267,6 +1873,7 @@ mod tests {
             youtube_ws_enabled: false,
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
+            domain_tracking_enabled: false,
         };
         assert_eq!(
             s.effective_game_ports(),
@@ -1317,6 +1924,7 @@ mod tests {
             youtube_ws_enabled: true,
             google_narrow_mode: true,
             hostlist_auto_enabled: true,
+            domain_tracking_enabled: false,
         };
 
         let args =
@@ -1328,13 +1936,13 @@ mod tests {
         assert!(args.contains(RUNTIME_IPSET_FILENAME));
         assert!(args.contains(RUNTIME_GOOGLE_NARROW_FILENAME));
         assert!(args.contains("--hostlist-auto="));
-        assert!(args.contains("--hostlist-auto-fail-threshold=3"));
+        assert!(args.contains("--hostlist-auto-fail-threshold=5"));
         // The detector is appended as the LAST profile: preset profile order stays untouched, so
         // the `--ipset=` strategies are not shadowed by an auto profile earlier in the chain.
         let segs: Vec<&str> = args.split(" --new ").collect();
         assert_eq!(segs.len(), 5);
         let last = segs.last().unwrap();
-        assert!(last.contains("--filter-tcp=80,443") && last.contains("--hostlist-auto="));
+        assert!(last.contains("--filter-tcp=80,443,8443") && last.contains("--hostlist-auto="));
         for seg in &segs[..segs.len() - 1] {
             assert!(
                 !seg.contains("--hostlist-auto="),
@@ -1405,19 +2013,23 @@ mod tests {
         assert_eq!(injected.matches("--hostlist-auto=").count(), 1);
         assert!(injected.starts_with(args), "existing strategies must stay intact");
         let last = *segs.last().unwrap();
-        assert!(last.contains("--filter-tcp=80,443"));
+        assert!(last.contains("--filter-tcp=80,443,8443"));
         assert!(last.contains("list-general-user.txt"));
-        assert!(last.contains("--hostlist-auto-fail-threshold=3"));
-        assert!(last.contains("--hostlist-auto-fail-time=60"));
+        assert!(last.contains("--hostlist-auto-fail-threshold=5"));
+        assert!(last.contains("--hostlist-auto-fail-time=120"));
         assert!(last.contains("--hostlist-auto-retrans-threshold=3"));
         assert!(last.contains("--hostlist-exclude="), "exclusions must be honoured");
         assert!(last.contains("list-exclude.txt"));
         // Same file as `--hostlist` so learned hosts are desynchronised on the next attempt.
         assert!(last.contains("--hostlist=\"") && last.contains("--hostlist-auto=\""));
-        assert!(last.contains("--dpi-desync=fake,multidisorder"));
-        assert!(last.contains("--dpi-desync-split-pos=1,midsld"));
-        assert!(last.contains("--dpi-desync-fooling=badseq"));
-        assert!(last.contains("--dpi-desync-repeats=6"));
+        // A mild desync identical to the working preset profiles: no `multidisorder`, no
+        // `midsld`, no `badseq`, no repeats, so a resolved subdomain cannot be corrupted.
+        assert!(last.contains("--dpi-desync=multisplit"));
+        assert!(last.contains("--dpi-desync-split-pos=1"));
+        assert!(!last.contains("multidisorder"));
+        assert!(!last.contains("midsld"));
+        assert!(!last.contains("badseq"));
+        assert!(!last.contains("--dpi-desync-repeats"));
         assert!(!segs[0].contains("--hostlist-auto="), "UDP profile stays unchanged");
 
         // Idempotent: already-configured arguments are not extended twice.

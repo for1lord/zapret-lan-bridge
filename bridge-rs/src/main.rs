@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zapret_tv_bridge_rs::{logger, menu, metrics, proxy, router, socks5};
+use zapret_tv_bridge_rs::{logger, menu, metrics, proxy, router, socks5, zapret_ctl};
 
 /// Multi-threaded Tokio runtime configuration builder enforcing 4 worker threads
 /// for minimal memory footprint (7-12 MB) on Windows IOCP.
@@ -48,8 +48,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return command_result(menu::cmd_firewall());
     }
     if args.iter().any(|a| a == "--fix-proxy") {
-        menu::cmd_fix_proxy();
+        menu::cmd_fix_proxy_at(&base_dir);
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--pc-proxy-enable") {
+        return command_result(menu::cmd_set_pc_proxy(&base_dir, true));
+    }
+    if args.iter().any(|a| a == "--pc-proxy-disable") {
+        return command_result(menu::cmd_set_pc_proxy(&base_dir, false));
     }
     if args
         .iter()
@@ -97,6 +103,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.iter().any(|a| a == "--update" || a == "--self-update") {
         return command_result(menu::cmd_self_update(&base_dir));
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--install-zip") {
+        // The path is optional: without it the newest downloaded `zapret-lan-bridge-v*.zip` is
+        // searched for in the install/shell folders, so no machine-specific path is needed.
+        let path = args
+            .get(pos + 1)
+            .filter(|arg| !arg.starts_with("--"))
+            .map(std::path::PathBuf::from);
+        return match zapret_tv_bridge_rs::updater::install_from_zip_or_find(
+            &base_dir,
+            path.as_deref(),
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                eprintln!("[!] {err}");
+                command_result(false)
+            }
+        };
     }
 
     // 3. Interactive Menu Mode
@@ -212,11 +236,14 @@ fn print_help() {
     println!("  --startup-disable  Disable Windows Startup");
     println!("  --firewall         Configure Windows Firewall rules");
     println!("  --fix-proxy        Reset Windows system proxy");
+    println!("  --pc-proxy-enable  Route this PC through the gateway PAC (like a phone)");
+    println!("  --pc-proxy-disable Turn the PC PAC proxy off (direct + winws only)");
     println!(
         "  --optimize-browsers Enable multi-threaded parallel downloading in Chromium browsers"
     );
     println!("  --check-update     Check GitHub Releases for a newer version");
     println!("  --update           Download and install the latest release (replaces old tasks)");
+    println!("  --install-zip [PATH] Install a downloaded release ZIP (auto-detected if PATH is omitted)");
     println!("  --test             Run network latency and DNS tests");
     println!("  -h, --help         Print help information");
     println!("  -v, --version      Print version information\n");
@@ -240,6 +267,12 @@ struct PidCleanup {
 impl Drop for PidCleanup {
     fn drop(&mut self) {
         stop_recorded_tg_pid(&self.base_dir);
+        // The PAC we may have installed points at a listener that is going away. Leaving it in
+        // place makes every browser request on the PC hang until the proxy times out, which users
+        // read as "the internet broke". Clearing it degrades to a direct connection instead.
+        if zapret_tv_bridge_rs::system_proxy::is_enabled(&self.base_dir) {
+            zapret_tv_bridge_rs::win32::clear_system_proxy();
+        }
         let _ = std::fs::remove_file(&self.ip_file);
         let _ = std::fs::remove_file(&self.pid_file);
     }
@@ -346,6 +379,8 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
     // Automatically ensure Zapret service is started if installed (skip in isolated custom-addr tests)
     if std::env::var_os("BRIDGE_PROXY_ADDR").is_none() {
         menu::sync_zapret_service_for_base_dir(&base_dir);
+        // Per-request tracking is opt-in; honour the saved setting from the very first request.
+        metrics::set_domain_tracking(zapret_ctl::ZapretSettings::load(&base_dir).domain_tracking_enabled);
     }
 
     if !is_daemon {
@@ -445,6 +480,12 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
             tg_addr
         ),
     );
+
+    // Re-apply the opt-in PC PAC proxy. `restore_network_defaults.bat`, group policies and
+    // third-party cleaners reset `AutoConfigURL`, and the proxy port can change between runs.
+    if std::env::var_os("BRIDGE_PROXY_ADDR").is_none() {
+        zapret_tv_bridge_rs::system_proxy::sync_on_start(&base_dir, http_addr.port());
+    }
 
     // Periodic housekeeping: 2 MB log auto-rotation + expired DNS cache pruning
     zapret_tv_bridge_rs::updater::trigger_background_update_check();

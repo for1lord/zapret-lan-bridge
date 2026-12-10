@@ -496,6 +496,9 @@ pub async fn handle_http_connect(
     let (host, port) = match parse_connect_target(target) {
         Some((h, p)) => (h, p),
         None => {
+            if let Ok(peer) = client.peer_addr() {
+                metrics.peers.record_reply(peer.ip(), target, "bad_request");
+            }
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             let _ = client.flush().await;
             metrics.inc_errors();
@@ -518,11 +521,20 @@ pub async fn handle_http_connect(
     if should_route {
         router.observe_domain(&host, reason);
     }
+    // Recorded for every request, verbose or not: "the panel opens but this site does not" is
+    // answered by whether the phone's request for that host ever reached the gateway.
+    let client_peer = client.peer_addr().ok().map(|addr| addr.ip());
+    if let Some(peer) = client_peer {
+        metrics.peers.record(peer, &host, should_route);
+    }
     let allow_local = client
         .peer_addr()
         .map(|addr| addr.ip().is_loopback())
         .unwrap_or(false);
     if let Some(blocked) = blocked_literal(&host, allow_local) {
+        if let Some(peer) = client_peer {
+            metrics.peers.record_reply(peer, &host, "blocked");
+        }
         if crate::logger::verbose_logging_enabled() {
             eprintln!("[Proxy] CONNECT {target} blocked: upstream is private/local");
         }
@@ -537,6 +549,10 @@ pub async fn handle_http_connect(
     let remote_conn = connect_upstream(&host, port, allow_local).await;
     let (remote, remote_ip, confirm_cache) = match remote_conn {
         Some(conn) => {
+            if should_route {
+                // The same site is often fetched by CDN address afterwards, without a hostname.
+                crate::router::remember_proxy_ip(conn.ip);
+            }
             if crate::logger::verbose_logging_enabled() {
                 println!(
                     "[Proxy] CONNECT {target} -> connected to upstream {}:{}",
@@ -546,6 +562,11 @@ pub async fn handle_http_connect(
             (conn.stream, conn.ip, conn.confirm_cache)
         }
         None => {
+            if let Some(peer) = client_peer {
+                // The client is about to see a 502 instead of a tunnel; on iOS and Android that very
+                // often surfaces as a TLS error, so it must not look like a broken rule.
+                metrics.peers.record_reply(peer, &host, "unreachable");
+            }
             if crate::logger::verbose_logging_enabled() {
                 eprintln!("[Proxy] CONNECT {target} -> FAILED to connect upstream");
             }
@@ -563,6 +584,10 @@ pub async fn handle_http_connect(
     tune_socket(&remote);
 
     // Send 200 Connection Established handshake response
+    let client_ip = client_peer;
+    if let Some(peer) = client_peer {
+        metrics.peers.record_reply(peer, &host, "tunnel");
+    }
     if let Err(e) = client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
@@ -593,6 +618,7 @@ pub async fn handle_http_connect(
         split_tls,
         auto_fail,
         metrics,
+        client_ip,
     )
     .await
 }
@@ -631,11 +657,18 @@ pub async fn handle_plain_http(
     if should_route {
         router.observe_domain(&host, reason);
     }
+    let client_peer = client.peer_addr().ok().map(|addr| addr.ip());
+    if let Some(peer) = client_peer {
+        metrics.peers.record(peer, &host, should_route);
+    }
     let allow_local = client
         .peer_addr()
         .map(|addr| addr.ip().is_loopback())
         .unwrap_or(false);
     if let Some(blocked) = blocked_literal(&host, allow_local) {
+        if let Some(peer) = client_peer {
+            metrics.peers.record_reply(peer, &host, "blocked");
+        }
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -645,9 +678,17 @@ pub async fn handle_plain_http(
 
     let remote_conn = connect_upstream(&host, port, allow_local).await;
     let (mut remote, remote_ip, confirm_cache) = match remote_conn {
-        Some(conn) => (conn.stream, conn.ip, conn.confirm_cache),
+        Some(conn) => {
+            if should_route {
+                crate::router::remember_proxy_ip(conn.ip);
+            }
+            (conn.stream, conn.ip, conn.confirm_cache)
+        }
         None => {
             metrics.inc_errors();
+            if let Some(peer) = client_peer {
+                metrics.peers.record_reply(peer, &host, "unreachable");
+            }
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
             let _ = client.flush().await;
             return Err(io::Error::new(
@@ -659,6 +700,9 @@ pub async fn handle_plain_http(
 
     tune_socket(&remote);
     let auto_fail = track_upstream_health(should_route, reason);
+    if let Some(peer) = client_peer {
+        metrics.peers.record_reply(peer, &host, "plain");
+    }
 
     let (mut client_read, mut client_write) = client.split();
     let (mut remote_read, mut remote_write) = remote.split();
@@ -726,63 +770,58 @@ pub(crate) fn should_split_tls(should_route: bool) -> bool {
     if !should_route {
         return false;
     }
-    match std::env::var("BRIDGE_TLS_SPLIT")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("off" | "0" | "false") => false,
-        Some("always" | "1" | "true") => true,
-        _ => !is_zapret_service_active_cached(),
-    }
+    // Off unless explicitly requested. A SOCKS/HTTP tunnel is a plain byte relay; rewriting the
+    // client's TLS here duplicates what the gateway's own winws already does and only adds ways for
+    // the handshake to break. Phones and TVs are the most sensitive clients (Network.framework
+    // rejects anything it dislikes with ERR_SSL_PROTOCOL_ERROR), so the proxy forwards ClientHello
+    // untouched and DPI evasion stays winws' job.
+    matches!(
+        std::env::var("BRIDGE_TLS_SPLIT")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("always" | "1" | "true")
+    )
 }
 
-fn is_zapret_service_active_cached() -> bool {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::OnceLock;
-    use std::time::Instant;
-
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    static LAST_CHECK_SEC: AtomicU64 = AtomicU64::new(0);
-    static LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-    let start = EPOCH.get_or_init(Instant::now);
-    let now_sec = start.elapsed().as_secs().max(1);
-    let prev = LAST_CHECK_SEC.load(Ordering::Relaxed);
-    if prev != 0 && now_sec.saturating_sub(prev) < 5 {
-        return LAST_ACTIVE.load(Ordering::Relaxed);
-    }
-    let active = crate::menu::query_zapret_service_fast()
-        .map(|(running, _)| running)
-        .unwrap_or(false);
-    LAST_ACTIVE.store(active, Ordering::Relaxed);
-    LAST_CHECK_SEC.store(now_sec, Ordering::Relaxed);
-    active
-}
-
-/// Splits a complete TLS ClientHello record (`0x16 0x03 ...`) into two valid TLS Handshake records.
+/// Splits a TLS ClientHello into two valid records so DPI sees two fragments.
+///
+/// The split point is inside the handshake *header* (the 4 bytes after the record header), never
+/// inside the ClientHello body: the second record starts with the message type and length, which
+/// is what a reassembling stack needs. An earlier version always cut after 2 bytes of the body and
+/// emitted a record that began mid-message - Chrome repaired it, but iOS/TV TLS stacks failed the
+/// handshake outright, which surfaced as `ERR_SSL_PROTOCOL_ERROR` on the phone only.
+///
+/// Returns `None` when there is nothing safe to split (not a ClientHello, or a record too short to
+/// place the cut inside the header), so the caller sends the original bytes unchanged.
 pub(crate) fn split_tls_client_hello(buf: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    if buf.len() < 10 || buf[0] != 0x16 || buf[1] != 0x03 || buf[5] != 0x01 {
+    const RECORD_HEADER: usize = 5;
+    const HANDSHAKE_HEADER: usize = 4;
+    if buf.len() < RECORD_HEADER + HANDSHAKE_HEADER || buf[0] != 0x16 || buf[1] != 0x03 {
         return None;
     }
     let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
-    if rec_len < 12 || 5 + rec_len > buf.len() {
+    if rec_len <= HANDSHAKE_HEADER || RECORD_HEADER + rec_len > buf.len() {
         return None;
     }
-    let payload = &buf[5..5 + rec_len];
-    let tail = &buf[5 + rec_len..];
-    let split_at = 2.min(payload.len() / 2);
-    if split_at == 0 || split_at >= payload.len() {
+    let payload = &buf[RECORD_HEADER..RECORD_HEADER + rec_len];
+    let tail = &buf[RECORD_HEADER + rec_len..];
+    if payload[0] != 0x01 {
+        // Only a ClientHello is split; other handshake messages are forwarded untouched.
+        return None;
+    }
+    let split_at = HANDSHAKE_HEADER;
+    if split_at >= payload.len() {
         return None;
     }
 
     let (p1, p2) = payload.split_at(split_at);
-    let mut rec1 = Vec::with_capacity(5 + p1.len());
+    let mut rec1 = Vec::with_capacity(RECORD_HEADER + p1.len());
     rec1.extend_from_slice(&[0x16, buf[1], buf[2]]);
     rec1.extend_from_slice(&(p1.len() as u16).to_be_bytes());
     rec1.extend_from_slice(p1);
 
-    let mut rec2 = Vec::with_capacity(5 + p2.len() + tail.len());
+    let mut rec2 = Vec::with_capacity(RECORD_HEADER + p2.len() + tail.len());
     rec2.extend_from_slice(&[0x16, buf[1], buf[2]]);
     rec2.extend_from_slice(&(p2.len() as u16).to_be_bytes());
     rec2.extend_from_slice(p2);
@@ -806,6 +845,8 @@ pub(crate) async fn relay_bidirectional_with_split(
     split_tls: bool,
     auto_fail_router: Option<Arc<SmartRouter>>,
     metrics: Arc<ProxyMetrics>,
+    // Client address, needed only to attribute the result in the per-device panel list.
+    peer: Option<std::net::IpAddr>,
 ) -> io::Result<()> {
     let mut pre_sent_up = 0u64;
     if split_tls {
@@ -863,6 +904,9 @@ pub(crate) async fn relay_bidirectional_with_split(
             }
             metrics.add_bytes_up(total_up);
             metrics.add_bytes_down(down);
+            if let Some(peer) = peer {
+                metrics.peers.record_finished(peer, host, total_up, down);
+            }
             if confirm_cache && down > 0 {
                 dns::remember_confirmed_ip(host, remote_ip);
             }
@@ -880,6 +924,11 @@ pub(crate) async fn relay_bidirectional_with_split(
         Err(e) => {
             if pre_sent_up > 0 {
                 metrics.add_bytes_up(pre_sent_up);
+            }
+            if let Some(peer) = peer {
+                metrics
+                    .peers
+                    .record_finished(peer, host, pre_sent_up, 0);
             }
             if crate::logger::verbose_logging_enabled() {
                 eprintln!("[Proxy] {label} {target} relay ended: {e}");
@@ -1006,6 +1055,8 @@ fn is_autoconfig_path(path: &str) -> bool {
             | "/nullsproxy.mobileconfig"
             | "/yandexdns.mobileconfig"
             | "/dns.mobileconfig"
+            | "/iphone.mobileconfig"
+            | "/apple.mobileconfig"
     )
 }
 
@@ -1273,18 +1324,41 @@ mod tests {
 
     #[test]
     fn test_split_tls_client_hello() {
+        // Record header (5) + handshake header (4) + body: the cut must land inside the handshake
+        // header so the second record starts with the message type and length.
         let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c];
         hello.extend_from_slice(&[0xAA; 12]);
         let (r1, r2) = split_tls_client_hello(&hello).expect("should split TLS ClientHello");
         assert_eq!(&r1[0..3], &[0x16, 0x03, 0x01]);
-        assert_eq!(u16::from_be_bytes([r1[3], r1[4]]), 2);
+        assert_eq!(u16::from_be_bytes([r1[3], r1[4]]), 4);
+        assert_eq!(&r1[5..], &[0x01, 0x00, 0x00, 0x0c]);
         assert_eq!(&r2[0..3], &[0x16, 0x03, 0x01]);
-        assert_eq!(u16::from_be_bytes([r2[3], r2[4]]), 14);
+        assert_eq!(u16::from_be_bytes([r2[3], r2[4]]), 12);
+        assert_eq!(&r2[5..], &[0xAA; 12]);
         let mut reassembled = Vec::new();
         reassembled.extend_from_slice(&r1[5..]);
         reassembled.extend_from_slice(&r2[5..]);
         assert_eq!(reassembled, &hello[5..]);
+    }
+
+    #[test]
+    fn split_tls_never_emits_a_record_starting_mid_message() {
+        // Regression: the second record used to start with a body byte, which Chrome tolerated but
+        // iOS rejected with ERR_SSL_PROTOCOL_ERROR.
+        let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c];
+        hello.extend_from_slice(&[0xBB; 12]);
+        let (r1, r2) = split_tls_client_hello(&hello).unwrap();
+        // The cut is inside the handshake header, so the first record carries exactly the type and
+        // length and the second begins with body bytes - both records are well formed.
+        assert_eq!(&r1[5..], &[0x01, 0x00, 0x00, 0x0c]);
+        assert_eq!(r2.len(), 5 + 12);
+        // Non-ClientHello and non-TLS payloads are forwarded untouched.
+        let mut server_hello = hello.clone();
+        server_hello[5] = 0x02;
+        assert!(split_tls_client_hello(&server_hello).is_none());
         assert!(split_tls_client_hello(b"GET / HTTP/1.1\r\n\r\n").is_none());
+        // Too short to place the cut inside the handshake header.
+        assert!(split_tls_client_hello(&[0x16, 0x03, 0x01, 0x00, 0x02, 0x01, 0x00]).is_none());
     }
 
     #[test]
@@ -1339,6 +1413,7 @@ mod tests {
                     false,
                     Some(r),
                     m,
+                    None,
                 )
                 .await;
             });

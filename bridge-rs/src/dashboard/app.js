@@ -88,6 +88,13 @@
   )
     choosePlatform("ios");
 
+  function size(bytes) {
+    const value = Number(bytes) || 0;
+    if (value < 1024) return value + " Б";
+    if (value < 1024 * 1024) return (value / 1024).toFixed(1) + " КБ";
+    return (value / (1024 * 1024)).toFixed(1) + " МБ";
+  }
+
   async function getJson(url, options) {
     const response = await fetch(url, { cache: "no-store", ...options });
     if (!response.ok && (!options || !options.method))
@@ -138,6 +145,35 @@
       byId("stat-down").textContent = bytes(stats.bytes_remote_to_client);
       byId("stat-up").textContent = bytes(stats.bytes_client_to_remote);
       byId("stat-uptime").textContent = uptime(stats.uptime_seconds);
+      const peerList = byId("peer-requests");
+      if (peerList) {
+        const peers = Array.isArray(stats.peers) ? stats.peers : [];
+        peerList.replaceChildren();
+        if (!peers.length) {
+          const item = document.createElement("li");
+          item.textContent = "Пока нет запросов через шлюз";
+          peerList.append(item);
+        }
+        for (const peer of peers.slice(0, 12)) {
+          const item = document.createElement("li");
+          const reply =
+            {
+              tunnel: "шлюз открыл туннель",
+              plain: "обычный HTTP",
+              blocked: "403: адрес заблокирован шлюзом",
+              unreachable: "502: шлюз не достучался до сайта",
+              bad_request: "400: некорректный запрос",
+            }[peer.reply] || peer.reply || "";
+          item.textContent =
+            peer.host + " · " + peer.client + " · " + peer.count + "× · " +
+            (peer.routed ? "через прокси" : "напрямую") +
+            " · ушло " + size(peer.bytes_up) + ", вернулось " + size(peer.bytes_down) +
+            (peer.active ? " · активно " + peer.active : "") +
+            (reply ? " · " + reply : "") +
+            " · " + peer.last_seen_secs + " с назад";
+          peerList.append(item);
+        }
+      }
       byId("update-version").textContent = update_version || "";
       byId("update-banner").hidden = !update_version;
       live.textContent = "Панель на связи";
@@ -328,6 +364,56 @@
           byId("zc-hostlist-auto").checked =
             data.settings.hostlist_auto_enabled !== false;
         }
+        if (byId("zc-domain-tracking")) {
+          byId("zc-domain-tracking").checked =
+            data.settings.domain_tracking_enabled === true;
+        }
+        if (byId("zc-pc-proxy")) {
+          byId("zc-pc-proxy").checked = !!data.pc_proxy_enabled;
+        }
+        if (byId("zc-pc-proxy-url") && data.pc_proxy_pac_url) {
+          byId("zc-pc-proxy-url").textContent = data.pc_proxy_pac_url;
+        }
+        const pcHint = byId("zc-pc-proxy-hint");
+        if (pcHint) {
+          pcHint.textContent = data.pc_proxy_active
+            ? "Windows сейчас использует PAC: " + data.pc_proxy_pac_url
+            : data.pc_proxy_enabled
+              ? "Флаг включён, но Windows ещё не применил PAC (" +
+                data.pc_proxy_pac_url +
+                "). Сохраните настройки ещё раз."
+              : "Windows использует прямое подключение: трафик ПК идёт только через winws.exe.";
+        }
+        // 127.0.0.1 looks wrong next to a LAN IP, so spell out that it is the PC's own loopback
+        // and that the same PAC is reachable on the LAN address as well.
+        const zipState = byId("zc-update-zip-state");
+        if (zipState) {
+          zipState.textContent = data.update_zip_available
+            ? "Найден архив: " + data.update_zip_available
+            : "Архив новее текущей версии не найден. Скачайте его из раздела Releases.";
+        }
+        if (byId("zc-btn-install-update")) {
+          byId("zc-btn-install-update").hidden = !data.update_zip_available;
+        }
+        const autoState = byId("zc-autostart-state");
+        if (autoState) {
+          autoState.textContent = data.autostart_enabled
+            ? "Автозапуск включён: после перезагрузки шлюз стартует сам."
+            : "Автозапуск выключен: после перезагрузки шлюз не запустится автоматически.";
+        }
+        if (byId("zc-btn-autostart")) {
+          byId("zc-btn-autostart").hidden = !!data.autostart_enabled;
+        }
+        const pcLan = byId("zc-pc-proxy-lan");
+        if (pcLan) {
+          const lan = data.pc_proxy_lan_url;
+          pcLan.textContent = lan
+            ? "127.0.0.1 — это сам ПК (loopback): адрес работает при любом локальном IP " +
+              "и не сломается, если сеть сменится. Для телефона и телевизора используйте " +
+              lan +
+              "."
+            : "";
+        }
         byId("zc-game-mode").value = data.settings.game_filter_mode || "all";
         byId("zc-game-tcp").value =
           data.settings.game_tcp_ports || "1024-65535";
@@ -366,6 +452,9 @@
       try {
         const payload = {
           apply_service: applyService,
+          pc_proxy_enabled: byId("zc-pc-proxy")
+            ? byId("zc-pc-proxy").checked
+            : null,
           settings: {
             selected_strategy: byId("zc-strategy").value,
             ipset_mode: byId("zc-ipset-mode").value,
@@ -374,6 +463,9 @@
             hostlist_auto_enabled: byId("zc-hostlist-auto")
               ? byId("zc-hostlist-auto").checked
               : true,
+            domain_tracking_enabled: byId("zc-domain-tracking")
+              ? byId("zc-domain-tracking").checked
+              : false,
             game_filter_mode: byId("zc-game-mode").value,
             game_tcp_ports: byId("zc-game-tcp").value.trim(),
             game_udp_ports: byId("zc-game-udp").value.trim(),

@@ -38,7 +38,50 @@ pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -
         list_stamp(&lists.join("list-exclude-user.txt"))
     );
     let (targets, excludes) = cached_tables(&lists, &stamp);
-    render_pac(&host, proxy_port, &targets, &excludes)
+    let mut script = render_pac(&host, proxy_port, &targets, &excludes);
+    // Phones and TVs have no other way to learn which domains the user added: the PC path also
+    // remembers the addresses they resolved to, but a client only ever sees hostnames, so the
+    // user's own rules must be in the PAC itself.
+    let (user_targets, user_excludes) = read_user_rules(&lists);
+    let target_refs: Vec<&str> = user_targets.iter().map(String::as_str).collect();
+    let exclude_refs: Vec<&str> = user_excludes.iter().map(String::as_str).collect();
+    script.push_str(&js_array("BRIDGE_USER_TARGETS", &target_refs));
+    script.push_str(&js_array("BRIDGE_USER_EXCLUDES", &exclude_refs));
+    let inner_override = r#"FindProxyForURL = (function (inner) {
+    return function (url, host) {
+        var h = String(host).toLowerCase();
+        // User rules win over the generic policy in both directions.
+        if (bridgeListed(h, BRIDGE_USER_EXCLUDES)) return "DIRECT";
+        if (bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY {proxy}";
+        var answer = inner(url, host);
+        // A static "direct" bucket (domestic TLD, app store CDN) must not swallow a site the
+        // user explicitly added; this is the exact case where the PC worked and the phone did not.
+        if (answer === "DIRECT" && bridgeListed(h, BRIDGE_USER_TARGETS)) return "PROXY {proxy}";
+        return answer;
+    };
+})(FindProxyForURL);
+"#
+    .replace("{proxy}", &format!("{host}:{proxy_port}; DIRECT"));
+    script.push_str(&inner_override);
+    script
+}
+
+/// Domains from the user's own lists, as PAC-ready suffixes.
+///
+/// Read straight from the files: the PAC is served to LAN clients by a different code path than
+/// the router, and a stale in-memory copy would silently drop the rules the user just saved.
+pub fn read_user_rules(lists: &Path) -> (Vec<String>, Vec<String>) {
+    let mut targets = HashSet::new();
+    let mut excludes = HashSet::new();
+    read_domain_file(&lists.join("list-general-user.txt"), &mut targets);
+    read_domain_file(&lists.join("list-exclude-user.txt"), &mut excludes);
+    targets.retain(|domain| !excludes.contains(domain));
+    excludes.retain(|domain| !targets.contains(domain));
+    let mut target_vec: Vec<String> = targets.into_iter().collect();
+    let mut exclude_vec: Vec<String> = excludes.into_iter().collect();
+    target_vec.sort();
+    exclude_vec.sort();
+    (target_vec, exclude_vec)
 }
 
 fn cached_tables(lists: &Path, stamp: &str) -> (String, String) {
@@ -139,6 +182,32 @@ function bridgePrivate(h) {{
 "#
     ));
     script
+}
+
+#[cfg(test)]
+mod served_pac_tests {
+    use super::*;
+
+    #[test]
+    fn user_rules_reach_lan_clients() {
+        // A phone cannot see the gateway's address registry, so the PAC itself has to carry the
+        // domains the user added - otherwise the PC works and the phone does not.
+        let dir = std::env::temp_dir().join(format!("ztb_pac_{:016x}", rand::random::<u64>()));
+        let lists = dir.join("lists");
+        fs::create_dir_all(&lists).unwrap();
+        fs::write(lists.join("list-general-user.txt"), "example-site.com\n").unwrap();
+        fs::write(lists.join("list-exclude-user.txt"), "keep-direct.example\n").unwrap();
+
+        let script = generate_served_pac("192.168.1.10", 8080, &dir);
+        assert!(script.contains("BRIDGE_USER_TARGETS"));
+        assert!(script.contains("example-site.com"));
+        assert!(script.contains("keep-direct.example"));
+        assert!(script.contains("PROXY 192.168.1.10:8080"));
+        // The wrapper must not break the original policy function.
+        assert!(script.contains("})(FindProxyForURL);"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 fn js_array(name: &str, items: &[&str]) -> String {

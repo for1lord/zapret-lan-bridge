@@ -635,6 +635,79 @@ pub fn reg_delete_value(root: isize, subkey: &str, value_name: &str) -> bool {
     }
 }
 
+/// Registry key holding the per-user WinINET proxy configuration.
+pub const INTERNET_SETTINGS_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+/// Reads the PAC URL currently configured for the Windows user, if any.
+pub fn system_pac_url() -> Option<String> {
+    reg_get_sz(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoConfigURL")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Points the Windows system proxy (WinINET: Edge, Chrome, Yandex, Steam, launchers) at a PAC URL.
+///
+/// `AutoDetect` is disabled on purpose: WPAD probing adds a delay to every request when no
+/// proxy is published on the LAN, which is exactly the "slow page load" symptom.
+#[cfg(windows)]
+pub fn set_system_pac(url: &str) -> bool {
+    #[link(name = "wininet")]
+    extern "system" {
+        fn InternetSetOptionW(
+            hInternet: *mut std::ffi::c_void,
+            dwOption: u32,
+            lpBuffer: *mut std::ffi::c_void,
+            dwBufferLength: u32,
+        ) -> i32;
+    }
+    // INTERNET_OPTION_SETTINGS_CHANGED = 39, INTERNET_OPTION_REFRESH = 37
+    let written = reg_set_sz(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoConfigURL", url);
+    if written {
+        reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoDetect", 0);
+        reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyEnable", 0);
+        reg_delete_value(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyServer");
+        reg_delete_value(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyOverride");
+        unsafe {
+            InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+            InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+        }
+    }
+    written
+}
+
+/// Removes the PAC URL and forces direct connections (the pre-v1.38 behaviour on the gateway PC).
+#[cfg(windows)]
+pub fn clear_system_proxy() -> bool {
+    #[link(name = "wininet")]
+    extern "system" {
+        fn InternetSetOptionW(
+            hInternet: *mut std::ffi::c_void,
+            dwOption: u32,
+            lpBuffer: *mut std::ffi::c_void,
+            dwBufferLength: u32,
+        ) -> i32;
+    }
+    reg_delete_value(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoConfigURL");
+    reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "AutoDetect", 0);
+    let disabled = reg_set_dword(HKEY_CURRENT_USER, INTERNET_SETTINGS_KEY, "ProxyEnable", 0);
+    unsafe {
+        InternetSetOptionW(std::ptr::null_mut(), 39, std::ptr::null_mut(), 0);
+        InternetSetOptionW(std::ptr::null_mut(), 37, std::ptr::null_mut(), 0);
+    }
+    disabled
+}
+
+#[cfg(not(windows))]
+pub fn set_system_pac(_url: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn clear_system_proxy() -> bool {
+    false
+}
+
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
@@ -744,6 +817,44 @@ pub fn service_state(name: &str) -> Result<Option<u32>, i32> {
     {
         let _ = name;
         Ok(None)
+    }
+}
+
+/// How long to wait for a service to reach `SERVICE_RUNNING` by itself.
+const SERVICE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Starts a service and waits until it is actually running.
+///
+/// `StartServiceW` only reports that the start was *accepted*: the service enters `START_PENDING`
+/// and can go straight to `STOPPED` when the new strategy's `winws.exe` exits immediately (a wrong
+/// arguments file, a missing `WinDivert64.sys`, a preset that does not match the network). Reporting
+/// success on the acceptance alone is what makes the panel say "running" for a process that is not
+/// there - and the reverse, a running strategy shown as stopped, comes from the same gap.
+pub fn service_start_and_wait(name: &str) -> bool {
+    if !service_start(name) {
+        return false;
+    }
+    service_wait_running(name, SERVICE_START_TIMEOUT)
+}
+
+/// Waits until `name` is `SERVICE_RUNNING` (4), `false` on `STOPPED` or after `timeout`.
+pub fn service_wait_running(name: &str, timeout: std::time::Duration) -> bool {
+    const SERVICE_RUNNING: u32 = 4;
+    const SERVICE_STOPPED: u32 = 1;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match service_state(name) {
+            // No service at all: a standalone winws.exe is checked by the caller.
+            Ok(None) => return false,
+            Ok(Some(SERVICE_RUNNING)) => return true,
+            Ok(Some(SERVICE_STOPPED)) => return false,
+            // START_PENDING / STOP_PENDING / CONTINUE_PENDING / PAUSE_PENDING.
+            Ok(Some(_)) | Err(_) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 

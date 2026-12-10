@@ -100,10 +100,12 @@ jobs:
           gh release download v1.24 --repo $env:GITHUB_REPOSITORY --pattern 'zapret-lan-bridge-v1.24.zip' --output $base
           if ($LASTEXITCODE -ne 0) { throw 'Unable to download the base distribution' }
           $manifest = Get-Content Cargo.toml -Raw
-          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+\.\d+)(?:\.0)?"') { throw 'Cannot read release version' }
+          # 1.39.0 -> "v1.39" (major.minor tags stay stable), 1.39.1 -> "v1.39.1".
+          if ($manifest -notmatch '(?m)^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') { throw 'Cannot read release version' }
+          $tagVersion = if ($Matches[3] -eq '0') { "$($Matches[1]).$($Matches[2])" } else { "$($Matches[1]).$($Matches[2]).$($Matches[3])" }
           ../scripts/package-windows.ps1 -BaseZip $base `
             -BridgeExe 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' `
-            -OutputZip "../dist/zapret-lan-bridge-v$($Matches[1]).zip"
+            -OutputZip "../dist/zapret-lan-bridge-v$tagVersion.zip"
       - name: Verify packaged dashboard and default Telegram engine
         if: github.event_name == 'push'
         shell: pwsh
@@ -219,18 +221,28 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $zips = @(Get-ChildItem -LiteralPath release -File -Filter '*.zip')
-          if ($zips.Count -ne 1 -or $zips[0].BaseName -notmatch '^zapret-lan-bridge-(v\d+\.\d+)$') {
+          if ($zips.Count -ne 1 -or $zips[0].BaseName -notmatch '^zapret-lan-bridge-(v\d+\.\d+(?:\.\d+)?)$') {
             throw 'Unexpected release ZIP name'
           }
           $tag = $Matches[1]
-          $release = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,targetCommitish 2>$null
-          if ($LASTEXITCODE -ne 0) { Write-Host 'No release draft to populate'; exit 0 }
-          $draft = $release | ConvertFrom-Json
-          if (!$draft.isDraft -or $draft.targetCommitish -ne $env:GITHUB_SHA) {
-            Write-Host 'The release is published or targets a different commit; no assets were changed'
+          # The step is self-sufficient: it finds the draft for this version by name (drafts have
+          # no tag yet, so `gh release view <tag>` cannot see them) and creates one when the release
+          # does not exist. A published release is never modified.
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list releases' }
+          $release = @($releases | Where-Object { $_.tag_name -eq $tag -or $_.name -like "$tag *" }) | Select-Object -First 1
+          if ($release -and !$release.draft) {
+            Write-Host "$tag is already published; no assets were changed"
             exit 0
           }
-          $assets = @(Get-ChildItem -LiteralPath release -File)
+          if (-not $release) {
+            $payload = @{ tag_name = $tag; name = $tag; draft = $true; target_commitish = $env:GITHUB_SHA } | ConvertTo-Json -Compress
+            $payload | Out-File -Encoding utf8 payload.json
+            $release = gh api -X POST "repos/$env:GITHUB_REPOSITORY/releases" --input payload.json | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw "Could not create the $tag draft" }
+          }
+          Write-Host "Draft: $($release.id) tag='$($release.tag_name)' target='$($release.target_commitish)'"
+          $assets = @(Get-ChildItem -LiteralPath release -File | Where-Object { $_.Name -like 'zapret-lan-bridge-*' })
           $paths = @($assets | ForEach-Object { $_.FullName })
-          gh release upload $tag @paths --clobber --repo $env:GITHUB_REPOSITORY
+          gh release upload $release.tag_name @paths --clobber --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'Could not attach files to the release draft' }
