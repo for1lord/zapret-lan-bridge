@@ -233,13 +233,21 @@ jobs:
           $tag = $Matches[1]
           # The step is self-sufficient: it finds the draft for this version by name (drafts have
           # no tag yet, so `gh release view <tag>` cannot see them) and creates one when the release
-          # does not exist. A published release is never modified.
+          # does not exist.
           $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not list releases' }
           $release = @($releases | Where-Object { $_.tag_name -eq $tag -or $_.name -like "$tag *" }) | Select-Object -First 1
-          if ($release -and !$release.draft) {
+          # A published release is normally left alone, but a publish that targets another commit
+          # means its assets were packaged before the final fix: the file said v1.40.9 while the
+          # binary came from the previous merge. Refresh exactly that case and nothing else.
+          $stale = $release -and !$release.draft -and ($release.target_commitish -ne $env:GITHUB_SHA)
+          if ($release -and !$release.draft -and !$stale) {
             Write-Host "$tag is already published; no assets were changed"
             exit 0
+          }
+          if ($stale) {
+            Write-Host "$tag was published from $($release.target_commitish); refreshing its assets from $($env:GITHUB_SHA)"
+            gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" -f target_commitish="$env:GITHUB_SHA" | Out-Null
           }
           if (-not $release) {
             $payload = @{ tag_name = $tag; name = $tag; draft = $true; target_commitish = $env:GITHUB_SHA } | ConvertTo-Json -Compress
