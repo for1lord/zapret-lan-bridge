@@ -2220,7 +2220,11 @@ mod tests {
         assert!(!args.contains("^!"), "{args}");
         // A doubled caret means a literal caret and must survive as one.
         assert!(args.contains("--dpi-desync-fake-tls=^x"), "{args}");
-        assert_eq!(startup_risk_of_args(&args), None);
+        // The real preset has no literal caret, so it must come out warning-free.
+        assert_eq!(
+            startup_risk_of_args("--dpi-desync-fake-tls=! --dpi-desync-fake-tls=0x00000000"),
+            None
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
