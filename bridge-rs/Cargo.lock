@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "zapret-tv-bridge-rs"
-version = "1.40.12"
+version = "1.40.13"
 dependencies = [
  "aes",
  "axum",

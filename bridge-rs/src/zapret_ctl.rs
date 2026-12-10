@@ -334,12 +334,19 @@ pub fn build_strategy_args_with_settings(
         return None;
     }
 
-    // Only the line-continuation caret goes away: it always ends a fragment. A caret in the
-    // middle (`--dpi-desync-fake-tls=^!`) means "empty value" and must survive, otherwise the
-    // argument becomes `--dpi-desync-fake-tls=` plus a stray `!` and winws.exe refuses to start.
+    // Two different things happen to a caret in a batch preset, and both must be undone:
+    //  * a trailing `^` continues the line, so it is dropped;
+    //  * a caret before a character escapes it (`^!` -> `!`, `^^` -> `^`, `^&` -> `&`), because the
+    //    presets run with delayed expansion. `--dpi-desync-fake-tls=^!` therefore means "built-in
+    //    fake" (`!` in zapret's own syntax), and passing the caret through makes winws.exe fail
+    //    with "could not read ^!".
     let joined = winws_lines
         .iter()
-        .map(|line| line.strip_suffix('^').unwrap_or(line).trim_end())
+        .map(|line| {
+            let line = line.trim_end();
+            let line = line.strip_suffix('^').unwrap_or(line).trim_end();
+            unescape_batch_caret(line)
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let full_cmd = joined.as_str();
@@ -534,23 +541,42 @@ pub fn enable_tcp_timestamps() -> Result<(), String> {
     }
 }
 
-/// Preset flags that make `winws` refuse to start.
+/// Removes cmd batch escaping from one fragment of a preset command line.
 ///
-/// `--dpi-desync-fake-tls=^!` in the `FAKE TLS AUTO` presets means "send an empty fake". The caret
-/// is part of the value, not a line continuation, so any preprocessing that treats `^` as a line
-/// break turns the argument into `--dpi-desync-fake-tls=` plus a stray `!`, and `winws.exe` exits
-/// immediately: the service never reaches RUNNING. That is the whole "TLS AUTO does not start"
-/// symptom, and it explains why every FAKE TLS AUTO preset failed while ALT11 worked.
+/// `^X` becomes `X` (`^!` -> `!`, `^^` -> `^`, `^&` -> `&`), and a trailing `^` is dropped because it
+/// only joined the line with the next one. This is what `service.bat` itself does before it builds
+/// the service command line, and what winws.exe expects to receive.
+pub(crate) fn unescape_batch_caret(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '^' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Arguments that make `winws` refuse to start.
+///
+/// The presets write `--dpi-desync-fake-tls=^!`, where `^` is batch escaping and the value is a plain
+/// `!` ("use the built-in fake", per zapret's own syntax). Passing the caret through makes winws.exe
+/// stop with "could not read ^!" - the whole "TLS AUTO does not start" symptom, and the reason every
+/// FAKE TLS AUTO preset failed while ALT11 worked.
 ///
 /// Returns a plain-words explanation, or `None` when the arguments look usable.
 pub fn startup_risk_of_args(args: &str) -> Option<String> {
     let mut problems: Vec<&str> = Vec::new();
-    // An option that lost its value, optionally followed by the orphaned token.
+    if args.contains("^") {
+        problems.push("осталось batch-экранирование «^»");
+    }
+    // An option that lost its value entirely.
     if args.contains("--dpi-desync-fake-tls= ") || args.ends_with("--dpi-desync-fake-tls=") {
         problems.push("потеряно значение --dpi-desync-fake-tls");
-    }
-    if args.split_whitespace().any(|token| token == "!") {
-        problems.push("лишний токен «!» в аргументах");
     }
     if problems.is_empty() {
         None
@@ -563,8 +589,7 @@ pub fn startup_risk_of_args(args: &str) -> Option<String> {
 pub fn startup_risk_hint(problems: &str) -> String {
     format!(
         "Аргументы стратегии выглядят повреждёнными ({problems}): winws.exe не запустится, и служба \
-         Zapret останется остановленной. Выберите стратегию заново или обновите версию, где значение \
-         «^!» сохраняется."
+         Zapret останется остановленной. Обновите версию: в ней «^!» из пресета передаётся как «!»."
     )
 }
 
@@ -2149,7 +2174,7 @@ mod tests {
 
     #[test]
     fn risky_tls_presets_are_recognised_and_safe_ones_are_not() {
-        // The exact difference the user hit: FAKE TLS AUTO broke the phone, ALT11 worked.
+        // FAKE TLS AUTO rewrites the handshake; ALT11 only splits, so it is treated as safe.
         let risky = "--filter-tcp=443 --dpi-desync=fake,multidisorder --dpi-desync-fooling=badseq --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com";
         let reasons = tls_risk_of_args(risky).expect("FAKE TLS AUTO must be flagged");
         assert!(reasons.contains("fake-tls-mod"), "{reasons}");
@@ -2173,27 +2198,10 @@ mod tests {
     }
 
     #[test]
-    fn mangled_arguments_are_reported_as_unstartable() {
-        // What the old preprocessing produced for `--dpi-desync-fake-tls=^!`.
-        let broken = "--filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls= ! --dpi-desync-fake-tls-mod=rnd";
-        let problems = startup_risk_of_args(broken).expect("must be flagged");
-        assert!(problems.contains("--dpi-desync-fake-tls"), "{problems}");
-        assert!(problems.contains("!"), "{problems}");
-        assert!(startup_risk_hint(&problems).contains("не запустится"));
-        // A value that survived is fine, even though it starts with a caret.
-        assert_eq!(
-            startup_risk_of_args("--dpi-desync-fake-tls=^! --dpi-desync-fake-tls=0x00000000"),
-            None
-        );
-        assert_eq!(startup_risk_of_args("--dpi-desync=fake,multisplit"), None);
-    }
-
-    #[test]
-    fn tls_auto_preset_keeps_its_empty_fake_tls_value() {
-        // `--dpi-desync-fake-tls=^!` means "send an empty fake": the caret is part of the value, not
-        // a line continuation. Turning it into a space produced `--dpi-desync-fake-tls=` plus a
-        // stray `!`, and winws.exe refused to start - which is why every FAKE TLS AUTO preset failed
-        // while ALT11 worked.
+    fn tls_auto_preset_sends_a_plain_bang_to_winws() {
+        // `^!` in the batch preset is escaping for `!`, and `--dpi-desync-fake-tls=!` means "use the
+        // built-in fake". Handing winws.exe the literal `^!` makes it stop with "could not read ^!",
+        // which is why every FAKE TLS AUTO preset failed to start.
         let dir = std::env::temp_dir().join(format!("ztb_caret_{:016x}", rand::random::<u64>()));
         let lists = dir.join("lists");
         std::fs::create_dir_all(&lists).unwrap();
@@ -2202,16 +2210,34 @@ mod tests {
             &bat,
             "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443 ^\r\n\
              --filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls=^! ^\r\n\
-             --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com\r\n",
+             --dpi-desync-fake-tls-mod=rnd,dupsid --dpi-desync-fake-tls=^^x\r\n",
         )
         .unwrap();
         let settings = ZapretSettings::default();
         let args = build_strategy_args_with_settings(&dir, &bat, &dir, &lists, &settings).unwrap();
-        assert!(args.contains("--dpi-desync-fake-tls=^!"), "{args}");
-        assert!(!args.contains("--dpi-desync-fake-tls= "), "{args}");
-        // Only line continuations are gone; no fragment may start with a stray caret.
-        assert!(!args.contains(" ^ "), "{args}");
+        assert!(args.contains("--dpi-desync-fake-tls=!"), "{args}");
+        // No escape survives, except the one a doubled caret explicitly asks for.
+        assert!(!args.contains("^!"), "{args}");
+        // A doubled caret means a literal caret and must survive as one.
+        assert!(args.contains("--dpi-desync-fake-tls=^x"), "{args}");
+        assert_eq!(startup_risk_of_args(&args), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn escape_left_in_arguments_is_reported_as_unstartable() {
+        // The shape that reached winws.exe before the fix.
+        let broken = "--filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls=^! --dpi-desync-fake-tls-mod=rnd";
+        let problems = startup_risk_of_args(broken).expect("must be flagged");
+        assert!(problems.contains("^"), "{problems}");
+        assert!(startup_risk_hint(&problems).contains("не запустится"));
+        // What the preset must produce after preprocessing.
+        assert_eq!(
+            startup_risk_of_args("--dpi-desync-fake-tls=! --dpi-desync-fake-tls=0x00000000"),
+            None
+        );
+        assert!(startup_risk_of_args("--dpi-desync-fake-tls= ").is_some());
+        assert!(startup_risk_of_args("--dpi-desync-fake-tls=").is_some());
     }
 
     #[test]

@@ -653,12 +653,15 @@ pub fn parse_strategy_args(bat_path: &Path, bin_dir: &Path, lists_dir: &Path) ->
         return None;
     }
 
-    // Only the line-continuation caret goes away: it always ends a fragment. A caret in the
-    // middle (`--dpi-desync-fake-tls=^!`) means "empty value" and must survive, otherwise the
-    // argument becomes `--dpi-desync-fake-tls=` plus a stray `!` and winws.exe refuses to start.
+    // Trailing `^` continues the line; `^X` escapes X (`^!` -> `!`), because the presets run with
+    // delayed expansion. Both are batch syntax and must be undone before winws.exe sees them.
     let joined = winws_lines
         .iter()
-        .map(|line| line.strip_suffix('^').unwrap_or(line).trim_end())
+        .map(|line| {
+            let line = line.trim_end();
+            let line = line.strip_suffix('^').unwrap_or(line).trim_end();
+            crate::zapret_ctl::unescape_batch_caret(line)
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let full_cmd = joined.as_str();
