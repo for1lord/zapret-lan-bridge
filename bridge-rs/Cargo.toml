@@ -1,6 +1,6 @@
 [package]
 name = "zapret-tv-bridge-rs"
-version = "1.40.11"
+version = "1.40.12"
 edition = "2021"
 
 [lib]

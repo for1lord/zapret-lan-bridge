@@ -48,7 +48,7 @@
         <p class="zc-hint" id="zc-tls-risk" hidden></p>
         <label class="zc-check">
           <input type="checkbox" id="zc-warn-tls">
-          <span><strong>Предупреждать о стратегиях, ломающих TLS</strong> — если в пресете есть подмена ClientHello (<code>fake-tls-mod</code>) или <code>fake-tls-mod</code>/<code>badseq</code>, предупреждать, что на телефонах и ТВ сайт может давать <code>ERR_SSL_PROTOCOL_ERROR</code>, хотя на ПК он открывается</span>
+          <span><strong>Предупреждать о проблемных стратегиях</strong> — если аргументы пресета не дадут <code>winws.exe</code> запуститься (например, потеряно значение вроде <code>^!</code>), или если пресет подменит рукопожатие (<code>fake-tls-mod</code>, <code>badseq</code>) и телефон получит <code>ERR_SSL_PROTOCOL_ERROR</code>, — показать предупреждение</span>
         </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-pc-proxy">

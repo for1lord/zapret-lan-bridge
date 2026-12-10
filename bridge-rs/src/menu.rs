@@ -653,7 +653,15 @@ pub fn parse_strategy_args(bat_path: &Path, bin_dir: &Path, lists_dir: &Path) ->
         return None;
     }
 
-    let full_cmd = winws_lines.join(" ").replace('^', " ");
+    // Only the line-continuation caret goes away: it always ends a fragment. A caret in the
+    // middle (`--dpi-desync-fake-tls=^!`) means "empty value" and must survive, otherwise the
+    // argument becomes `--dpi-desync-fake-tls=` plus a stray `!` and winws.exe refuses to start.
+    let joined = winws_lines
+        .iter()
+        .map(|line| line.strip_suffix('^').unwrap_or(line).trim_end())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let full_cmd = joined.as_str();
     if let Some(pos) = find_ignore_ascii_case(&full_cmd, "winws.exe") {
         let after = full_cmd[pos + "winws.exe".len()..].trim();
         let cleaned_after = after.trim_start_matches(|c| c == '"' || c == '\'').trim();
@@ -1123,6 +1131,9 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
         let _ = crate::zapret_ctl::enable_tcp_timestamps();
     }
     if settings.warn_on_tls_risky_strategy {
+        if let Some(problems) = crate::zapret_ctl::startup_risk_of_args(&parsed_args) {
+            eprintln!("[!] {}", crate::zapret_ctl::startup_risk_hint(&problems));
+        }
         if let Some(reasons) = crate::zapret_ctl::tls_risk_of_args(&parsed_args) {
             eprintln!("[!] {}", crate::zapret_ctl::tls_risk_hint(&reasons));
         }

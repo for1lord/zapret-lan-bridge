@@ -998,8 +998,16 @@ async fn zapret_config_get_handler(
             r"System\CurrentControlSet\Services\zapret",
             "ImagePath",
         )
-        .and_then(|image| crate::zapret_ctl::tls_risk_of_args(&image))
-        .map(|reasons| crate::zapret_ctl::tls_risk_hint(&reasons))
+        .map(|image| {
+            if let Some(problems) = crate::zapret_ctl::startup_risk_of_args(&image) {
+                // Args that cannot start winws.exe are the more severe answer.
+                crate::zapret_ctl::startup_risk_hint(&problems)
+            } else {
+                crate::zapret_ctl::tls_risk_of_args(&image)
+                    .map(|reasons| crate::zapret_ctl::tls_risk_hint(&reasons))
+                    .unwrap_or_default()
+            }
+        })
         .unwrap_or_default();
         ZapretConfigResponse {
             ok: true,
