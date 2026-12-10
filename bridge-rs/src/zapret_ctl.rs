@@ -724,7 +724,8 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 
-    if !menu::stop_zapret_service_gracefully() {
+    // The WinDivert driver is left in place: the next winws.exe reuses it.
+    if !menu::stop_zapret_service_only() {
         return Err("Не удалось остановить текущую службу Zapret перед перенастройкой.".to_string());
     }
     if !win32::configure_zapret_service(&full_bin_path) {

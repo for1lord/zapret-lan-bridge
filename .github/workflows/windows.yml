@@ -149,7 +149,7 @@ jobs:
             }
             $stage = 'Bundled binary reports the packaged version'
             $expected = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-            $reported = & $exe --version
+            $reported = (& $exe --version | Out-String).Trim()
             if ($LASTEXITCODE -ne 0 -or "$reported" -notmatch [regex]::Escape($expected)) {
               throw "Packaged binary reports '$reported' but Cargo.toml says $expected"
             }

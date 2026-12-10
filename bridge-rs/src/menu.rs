@@ -367,22 +367,33 @@ fn unload_windivert_drivers() {
     std::thread::sleep(std::time::Duration::from_millis(150));
 }
 
-pub fn stop_zapret_service_gracefully() -> bool {
+/// Stops the Zapret service and leaves the WinDivert driver alone.
+///
+/// Used whenever the service must simply come back: a restart, a strategy switch, a hostlist reload.
+/// The driver is a kernel service owned by this machine and is not part of restarting `winws.exe`.
+pub fn stop_zapret_service_only() -> bool {
     match win32::service_state("zapret") {
-        Ok(None | Some(1)) => {
-            unload_windivert_drivers();
-            true
-        }
+        Ok(None | Some(1)) => true,
         Ok(Some(_)) => {
             let _ = win32::service_stop("zapret");
-            let stopped = wait_for_zapret(false);
-            if stopped {
-                unload_windivert_drivers();
-            }
-            stopped
+            wait_for_zapret(false)
         }
         Err(_) => false,
     }
+}
+
+/// Stops the service **and removes the WinDivert drivers**, so `WinDivert64.sys` is unlocked.
+///
+/// Only for situations where the file really has to be replaced or the install is going away
+/// (update, remove-all). Deleting the drivers is destructive and asynchronous: a `winws.exe` that
+/// runs a moment later cannot reopen them and exits with "unable to open the WinDivert driver",
+/// which is how a freshly applied strategy ended up STOPPED right after it was reported as started.
+pub fn stop_zapret_service_gracefully() -> bool {
+    let stopped = stop_zapret_service_only();
+    if stopped {
+        unload_windivert_drivers();
+    }
+    stopped
 }
 
 /// Strips NTFS `Zone.Identifier` ("Mark of the Web") streams from `base_dir` executables
@@ -880,6 +891,9 @@ pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
         return false;
     }
 
+    // The daemon loads the same registry value and would answer this question on its own, but by then
+    // the answer is only in a log: asking the SCM again after the start reports what really happened,
+    // and a stopped service here would otherwise be discovered by the user, not by us.
     println!("\n[*] Перезапуск локального шлюза для Smart TV и мобильных устройств...");
     if !cmd_stop(base_dir) || !cmd_start(base_dir) || !cmd_firewall() {
         eprintln!(
@@ -896,9 +910,26 @@ pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
         );
         return false;
     }
-    println!("[+] Служба Zapret и шлюз запущены, входящие правила для частной сети добавлены.");
+    let (zapret_running, strategy) = get_zapret_service_status();
+    if zapret_running {
+        println!("[+] Служба Zapret и шлюз запущены, входящие правила для частной сети добавлены.");
+        cmd_status(base_dir);
+        return true;
+    }
+
+    // Do not report a configuration that is not running: print the status (which shows the truth)
+    // and name the one command that reproduces the failure in full.
+    eprintln!(
+        "[!] Служба Zapret не работает{}, хотя стратегия была применена.\
+         Запустите ZapretTVBridge.exe --status для подробностей.",
+        if strategy.is_empty() {
+            String::new()
+        } else {
+            format!(" (стратегия [{strategy}])")
+        }
+    );
     cmd_status(base_dir);
-    true
+    false
 }
 
 /// Ensures Zapret service is running if installed in the system.
@@ -1094,7 +1125,9 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 
-    if !stop_zapret_service_gracefully() {
+    // The driver stays: it is reused by the next winws.exe, and removing it is what made the new
+    // strategy die right after the switch.
+    if !stop_zapret_service_only() {
         eprintln!("[!] Не удалось остановить службу Zapret.");
         return false;
     }
@@ -1141,13 +1174,16 @@ pub fn cmd_remove_strategy() -> bool {
     }
 
     println!("\n[*] Остановка и удаление службы Zapret...");
-    if !stop_zapret_service_gracefully()
+    if !stop_zapret_service_only()
         || (win32::service_state("zapret") != Ok(None) && !win32::service_delete("zapret"))
     {
         eprintln!("[!] Не удалось удалить службу Zapret.");
         return false;
     }
 
+    // The install is being removed, so now the driver may (and should) go: that is what unlocks
+    // `bin\WinDivert64.sys` for the next version.
+    unload_windivert_drivers();
     println!("[+] Служба Zapret успешно остановлена и удалена.");
     true
 }
@@ -1448,7 +1484,7 @@ pub fn cmd_stop_update_processes(base_dir: &Path) -> bool {
 pub fn cmd_restart(base_dir: &Path) -> bool {
     println!("[*] Перезапуск сервисов...");
     if win32::service_state("zapret") == Ok(Some(4))
-        && !(stop_zapret_service_gracefully()
+        && !(stop_zapret_service_only()
             && win32::service_start("zapret")
             && wait_for_zapret(true))
     {
@@ -1459,6 +1495,14 @@ pub fn cmd_restart(base_dir: &Path) -> bool {
 }
 
 /// Displays bridge status, IP, port, and client setup links.
+/// Prints the version line the console banner and the packaged smoke test both expect.
+pub fn print_version() {
+    println!(
+        "ZAPRET TV & MOBILE BRIDGE MANAGER v{}",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 pub fn cmd_status(base_dir: &Path) {
     let (is_running, pid) = is_bridge_running(base_dir);
     let (zapret_running, zapret_strat) = get_zapret_service_status();
@@ -2248,7 +2292,7 @@ pub fn cmd_sync_rules(base_dir: &Path) -> bool {
         Ok(count) => {
             println!("  [+] База правил обновлена: {count} доменов");
             println!("  [*] Перезапуск службы Zapret для применения новых правил...");
-            if stop_zapret_service_gracefully()
+            if stop_zapret_service_only()
                 && win32::service_start("zapret")
                 && wait_for_zapret(true)
             {

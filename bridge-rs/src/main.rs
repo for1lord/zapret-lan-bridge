@@ -16,10 +16,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-v") {
-        println!(
-            "Zapret TV & Mobile Bridge (Rust Core) v{}",
-            env!("CARGO_PKG_VERSION")
-        );
+        // One format for both callers: the packaged smoke test compares this line with Cargo.toml
+        // before a release is published, so it must not drift from the console banner.
+        menu::print_version();
         return Ok(());
     }
 
