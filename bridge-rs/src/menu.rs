@@ -1532,6 +1532,12 @@ pub fn cmd_status(base_dir: &Path) {
             match last.0 {
                 // 0 = success, 267008 = still running (the task action already returned).
                 0 | 267008 => println!("  Автозапуск:     последний запуск {:?} — успешно", last.1),
+                // 267011 = 0x41303, "the task has not yet run": not an error, just a logon that
+                // has not happened since the task was created. Reporting it as a failure taught the
+                // user to ignore the line that is supposed to warn them.
+                267011 => println!(
+                    "  Автозапуск:     задача создана, но ещё ни разу не выполнялась — войдите в Windows заново"
+                ),
                 code => println!(
                     "  Автозапуск:     последний запуск {:?} — ошибка Планировщика {code}",
                     last.1

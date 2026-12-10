@@ -1417,6 +1417,9 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
                 Some((0 | 267008, when)) => format!(
                     "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически. Последний запуск: {when} — успешно."
                 ),
+                // 267011 = 0x41303, "the task has not yet run": the logon simply has not happened
+                // since the task was created, which is not a failure.
+                Some((267011, _)) => "Задача Zapret_TV_Bridge создана. Она выполнится при следующем входе в Windows — сейчас она ещё ни разу не запускалась.".to_string(),
                 Some((code, when)) => format!(
                     "Задача Zapret_TV_Bridge есть, но последний запуск ({when}) завершился кодом {code}. Нажмите «Включить автозапуск», чтобы пересоздать задачу, и перезагрузитесь."
                 ),
