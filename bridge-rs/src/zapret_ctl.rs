@@ -517,6 +517,147 @@ pub fn enable_tcp_timestamps() -> Result<(), String> {
     }
 }
 
+/// Explains *why* a strategy did not start, instead of only saying that it did not.
+///
+/// The service gives no output of its own: `winws.exe` starts as a child, prints why it refuses the
+/// arguments, and exits; the SCM only records a stop with an error code. Running the same command
+/// once by hand turns that silence into the actual message (a missing `WinDivert64.sys`, an
+/// unparsable `--filter`, an unknown `--dpi-desync` value, a locked fake blob) plus the exit code.
+fn strategy_failure_message(
+    base_dir: &Path,
+    strategy: &str,
+    winws_exe: &Path,
+    args: &str,
+) -> String {
+    let mut message = format!("Стратегия «{strategy}» не запустилась: winws.exe завершился сразу после старта.");
+    if let Some(state) = crate::win32::service_state("zapret").ok().flatten() {
+        message.push_str(&format!(" Состояние службы Zapret: {state}."));
+    }
+
+    let output = {
+        let mut cmd = Command::new(winws_exe);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(split_command_line(args)).current_dir(base_dir).output()
+    };
+
+    match output {
+        Ok(out) => {
+            let code = out
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "неизвестен".to_string());
+            let text = collect_winws_output(&out.stdout, &out.stderr);
+            message.push_str(&format!(" Код выхода: {code}."));
+            if !text.is_empty() {
+                message.push_str(" Вывод winws.exe: ");
+                message.push_str(&text);
+            } else {
+                message.push_str(" winws.exe ничего не вывел: чаще всего это отсутствующий или не подписанный bin\\WinDivert64.sys, либо ошибка в аргументах стратегии.");
+            }
+        }
+        Err(e) => {
+            message.push_str(&format!(" Не удалось запустить winws.exe для проверки: {e}."));
+        }
+    }
+
+    // The service log and the driver state answer the two remaining cases.
+    if let Some(driver) = crate::win32::service_state("WinDivert").ok().flatten() {
+        message.push_str(&format!(" Драйвер WinDivert: состояние {driver}."));
+    } else {
+        message.push_str(" Драйвер WinDivert не зарегистрирован: установите пакет заново (bin\\WinDivert64.sys).");
+    }
+    if let Some(event) = recent_windivert_log() {
+        message.push_str(&format!(" Журнал Windows: {event}"));
+    }
+    message
+}
+
+/// Splits a `winws.exe` argument string the way the Windows command line parser does.
+///
+/// Quotes are removed and their content kept together, so a path with a space stays one argument;
+/// this is what the service itself receives, so the manual run reproduces it exactly.
+fn split_command_line(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut started = false;
+    for ch in args.chars() {
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if started || !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started || !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Takes the last few lines of `winws.exe` output: the error is at the end, the banner at the start.
+fn collect_winws_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut lines: Vec<String> = String::from_utf8_lossy(stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(stderr).lines())
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    while lines.len() > 6 {
+        lines.remove(0);
+    }
+    let joined = lines.join(" | ");
+    if joined.chars().count() > 600 {
+        joined.chars().take(600).collect()
+    } else {
+        joined
+    }
+}
+
+/// Reads the newest "Application" log record about WinDivert or winws.
+///
+/// The service itself discards the child's output, but WinDivert reports its own failures to the
+/// Windows event log (unsigned driver, blocked by policy, service start failure). That message is
+/// usually the whole answer to "the strategy does not start", and it survives the process.
+fn recent_windivert_log() -> Option<String> {
+    let mut cmd = Command::new("powershell");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$e = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -like '*WinDivert*' -or $_.Message -like '*WinDivert*' -or $_.Message -like '*winws*' } | Select-Object -First 1; if ($e) { Write-Output ($e.TimeCreated.ToString('HH:mm:ss') + ' ' + ($e.Message -replace '\s+', ' ')) }",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() > 400 {
+        text.chars().take(400).collect()
+    } else {
+        text
+    })
+}
+
 /// Applies `settings` and installs/restarts the `zapret` Windows service with the selected strategy.
 pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> Result<String, String> {
     if !cfg!(windows) {
@@ -621,9 +762,12 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
     if !win32::service_wait_running("zapret", Duration::from_secs(12))
         && !win32::is_process_running("winws.exe")
     {
-        return Err(
-            "Служба Zapret не перешла в состояние RUNNING: winws.exe не запустился с этой стратегией. Проверьте драйвер WinDivert и файл стратегии.".to_string(),
-        );
+        return Err(strategy_failure_message(
+            base_dir,
+            &selected_name,
+            &win32_exe,
+            &parsed_args,
+        ));
     }
 
     Ok(selected_name)
@@ -1891,6 +2035,36 @@ mod tests {
 
         s.game_filter_mode = GameFilterMode::Disabled;
         assert_eq!(s.effective_game_ports(), ("12".into(), "12".into()));
+    }
+
+    #[test]
+    fn manual_winws_rerun_gets_the_same_arguments() {
+        // The failure report re-runs winws.exe to capture its message, so the split must reproduce
+        // exactly what the service received: quoted paths stay one argument, quotes disappear.
+        let args = "--wf-tcp=80,443 --hostlist=\"C:\\Zapret Folder\\lists\\list.txt\" --new --filter-tcp=443 --dpi-desync=fake";
+        let parts = split_command_line(args);
+        assert_eq!(
+            parts,
+            vec![
+                "--wf-tcp=80,443",
+                "--hostlist=C:\\Zapret Folder\\lists\\list.txt",
+                "--new",
+                "--filter-tcp=443",
+                "--dpi-desync=fake",
+            ]
+        );
+        assert!(split_command_line("   ").is_empty());
+    }
+
+    #[test]
+    fn winws_output_keeps_the_tail_and_is_bounded() {
+        let stdout = b"banner\nstart\n";
+        let stderr = b"error: couldn't open WinDivert64.sys\n";
+        let text = collect_winws_output(stdout, stderr);
+        assert!(text.contains("WinDivert64.sys"));
+        assert!(text.contains("banner"));
+        let long: Vec<u8> = (0..200).flat_map(|i| format!("line{i}\n").into_bytes()).collect();
+        assert!(collect_winws_output(&long, b"").chars().count() <= 600);
     }
 
     #[test]
