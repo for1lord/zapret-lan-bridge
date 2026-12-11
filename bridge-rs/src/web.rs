@@ -899,6 +899,9 @@ struct ZapretConfigResponse {
     ok: bool,
     service_active: bool,
     active_strategy: String,
+    /// Set when the applied preset can break the TLS handshake of phones/TVs (see
+    /// `tls_risk_of_args`). Empty when the preset is safe.
+    tls_risk: String,
     strategies: Vec<String>,
     settings: crate::zapret_ctl::ZapretSettings,
     fakes: crate::zapret_ctl::ActiveFakesStatus,
@@ -988,10 +991,29 @@ async fn zapret_config_get_handler(
         let settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
         let fakes = crate::zapret_ctl::inspect_active_fakes(&base_dir);
         let diagnostics = crate::zapret_ctl::run_system_diagnostics(&base_dir);
+        // The applied preset is what the running winws.exe was started with, so the risk is read
+        // from the service image, not from the .bat that may have been edited since.
+        let tls_risk = crate::win32::reg_get_sz(
+            crate::win32::HKEY_LOCAL_MACHINE,
+            r"System\CurrentControlSet\Services\zapret",
+            "ImagePath",
+        )
+        .map(|image| {
+            if let Some(problems) = crate::zapret_ctl::startup_risk_of_args(&image) {
+                // Args that cannot start winws.exe are the more severe answer.
+                crate::zapret_ctl::startup_risk_hint(&problems)
+            } else {
+                crate::zapret_ctl::tls_risk_of_args(&image)
+                    .map(|reasons| crate::zapret_ctl::tls_risk_hint(&reasons))
+                    .unwrap_or_default()
+            }
+        })
+        .unwrap_or_default();
         ZapretConfigResponse {
             ok: true,
             service_active,
             active_strategy,
+            tls_risk,
             strategies,
             settings,
             fakes,

@@ -147,6 +147,12 @@ jobs:
             if (!$helper -or $helper.CommandLine -notmatch '(?:^|\s)--no-h2(?:\s|$)') {
               throw 'The bundled helper was not started with --no-h2'
             }
+            $stage = 'Bundled binary reports the packaged version'
+            $expected = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            $reported = (& $exe --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or "$reported" -notmatch [regex]::Escape($expected)) {
+              throw "Packaged binary reports '$reported' but Cargo.toml says $expected"
+            }
             $stage = 'Primary LAN dashboard'
             $mainAddress = (Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.ip') -Raw).Trim()
             $page = Invoke-WebRequest "$baseUrl/" -Headers @{ Host = $mainAddress } -TimeoutSec 5
@@ -218,6 +224,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          STEP_STARTED_AT: ${{ github.event.head_commit.timestamp }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           $zips = @(Get-ChildItem -LiteralPath release -File -Filter '*.zip')
@@ -227,13 +234,27 @@ jobs:
           $tag = $Matches[1]
           # The step is self-sufficient: it finds the draft for this version by name (drafts have
           # no tag yet, so `gh release view <tag>` cannot see them) and creates one when the release
-          # does not exist. A published release is never modified.
+          # does not exist.
           $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Could not list releases' }
           $release = @($releases | Where-Object { $_.tag_name -eq $tag -or $_.name -like "$tag *" }) | Select-Object -First 1
-          if ($release -and !$release.draft) {
+          # A published release is normally left alone, but a publish that targets another commit
+          # means its assets were packaged before the final fix: the file said v1.40.9 while the
+          # binary came from the previous merge. Refresh exactly that case and nothing else.
+          # The first asset tells the same story when only the source tree moved: the archive then
+          # predates the binary that was just built and verified.
+          $firstAsset = if ($release -and $release.assets.Count -gt 0) { ($release.assets | Sort-Object id | Select-Object -First 1) } else { $null }
+          $assetsSkipped = $firstAsset -and ([datetime]$firstAsset.created_at -lt [datetime]$env:STEP_STARTED_AT)
+          $stale = $release -and !$release.draft -and (
+            ($release.target_commitish -ne $env:GITHUB_SHA) -or $assetsSkipped
+          )
+          if ($release -and !$release.draft -and !$stale) {
             Write-Host "$tag is already published; no assets were changed"
             exit 0
+          }
+          if ($stale) {
+            Write-Host "$tag was published from $($release.target_commitish); refreshing its assets from $($env:GITHUB_SHA)"
+            gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" -f target_commitish="$env:GITHUB_SHA" | Out-Null
           }
           if (-not $release) {
             $payload = @{ tag_name = $tag; name = $tag; draft = $true; target_commitish = $env:GITHUB_SHA } | ConvertTo-Json -Compress

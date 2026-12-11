@@ -86,6 +86,14 @@ pub struct ZapretSettings {
     /// Off by default: it costs a lock and a map update on every single proxied request, which is
     /// wasted work on a gateway that only needs to forward bytes.
     pub domain_tracking_enabled: bool,
+    /// Warn when a preset cannot start, or can disturb the client's TLS handshake (see
+    /// [`startup_risk_of_args`] and [`tls_risk_of_args`]).
+    ///
+    /// Two different symptoms live here. A preset whose arguments get mangled never starts at all
+    /// (the `FAKE TLS AUTO` family, whose `=^!` value was being split). A preset that fakes the
+    /// handshake can start and still break phones and TVs while the PC works. Both are warnings, not
+    /// blocks, because it is the user's machine.
+    pub warn_on_tls_risky_strategy: bool,
 }
 
 impl Default for ZapretSettings {
@@ -100,6 +108,7 @@ impl Default for ZapretSettings {
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
             domain_tracking_enabled: false,
+            warn_on_tls_risky_strategy: true,
         }
     }
 }
@@ -325,7 +334,22 @@ pub fn build_strategy_args_with_settings(
         return None;
     }
 
-    let full_cmd = winws_lines.join(" ").replace('^', " ");
+    // Two different things happen to a caret in a batch preset, and both must be undone:
+    //  * a trailing `^` continues the line, so it is dropped;
+    //  * a caret before a character escapes it (`^!` -> `!`, `^^` -> `^`, `^&` -> `&`), because the
+    //    presets run with delayed expansion. `--dpi-desync-fake-tls=^!` therefore means "built-in
+    //    fake" (`!` in zapret's own syntax), and passing the caret through makes winws.exe fail
+    //    with "could not read ^!".
+    let joined = winws_lines
+        .iter()
+        .map(|line| {
+            let line = line.trim_end();
+            let line = line.strip_suffix('^').unwrap_or(line).trim_end();
+            unescape_batch_caret(line)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let full_cmd = joined.as_str();
     let pos = full_cmd
         .as_bytes()
         .windows("winws.exe".len())
@@ -517,6 +541,243 @@ pub fn enable_tcp_timestamps() -> Result<(), String> {
     }
 }
 
+/// Removes cmd batch escaping from one fragment of a preset command line.
+///
+/// `^X` becomes `X` (`^!` -> `!`, `^^` -> `^`, `^&` -> `&`), and a trailing `^` is dropped because it
+/// only joined the line with the next one. This is what `service.bat` itself does before it builds
+/// the service command line, and what winws.exe expects to receive.
+pub(crate) fn unescape_batch_caret(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '^' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Arguments that make `winws` refuse to start.
+///
+/// The presets write `--dpi-desync-fake-tls=^!`, where `^` is batch escaping and the value is a plain
+/// `!` ("use the built-in fake", per zapret's own syntax). Passing the caret through makes winws.exe
+/// stop with "could not read ^!" - the whole "TLS AUTO does not start" symptom, and the reason every
+/// FAKE TLS AUTO preset failed while ALT11 worked.
+///
+/// Returns a plain-words explanation, or `None` when the arguments look usable.
+pub fn startup_risk_of_args(args: &str) -> Option<String> {
+    let mut problems: Vec<&str> = Vec::new();
+    if args.contains("^") {
+        problems.push("осталось batch-экранирование «^»");
+    }
+    // An option that lost its value entirely.
+    if args.contains("--dpi-desync-fake-tls= ") || args.ends_with("--dpi-desync-fake-tls=") {
+        problems.push("потеряно значение --dpi-desync-fake-tls");
+    }
+    if problems.is_empty() {
+        None
+    } else {
+        Some(problems.join(", "))
+    }
+}
+
+/// Short, human answer for the panel and the console.
+pub fn startup_risk_hint(problems: &str) -> String {
+    format!(
+        "Аргументы стратегии выглядят повреждёнными ({problems}): winws.exe не запустится, и служба \
+         Zapret останется остановленной. Обновите версию: в ней «^!» из пресета передаётся как «!»."
+    )
+}
+
+/// Explains *why* a strategy did not start, instead of only saying that it did not.
+///
+/// The service gives no output of its own: `winws.exe` starts as a child, prints why it refuses the
+/// arguments, and exits; the SCM only records a stop with an error code. Running the same command
+/// once by hand turns that silence into the actual message (a missing `WinDivert64.sys`, an
+/// unparsable `--filter`, an unknown `--dpi-desync` value, a locked fake blob) plus the exit code.
+fn strategy_failure_message(
+    base_dir: &Path,
+    strategy: &str,
+    winws_exe: &Path,
+    args: &str,
+) -> String {
+    let mut message = format!("Стратегия «{strategy}» не запустилась: winws.exe завершился сразу после старта.");
+    if let Some(state) = crate::win32::service_state("zapret").ok().flatten() {
+        message.push_str(&format!(" Состояние службы Zapret: {state}."));
+    }
+
+    let output = {
+        let mut cmd = Command::new(winws_exe);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args(split_command_line(args)).current_dir(base_dir).output()
+    };
+
+    match output {
+        Ok(out) => {
+            let code = out
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "неизвестен".to_string());
+            let text = collect_winws_output(&out.stdout, &out.stderr);
+            message.push_str(&format!(" Код выхода: {code}."));
+            if !text.is_empty() {
+                message.push_str(" Вывод winws.exe: ");
+                message.push_str(&text);
+            } else {
+                message.push_str(" winws.exe ничего не вывел: чаще всего это отсутствующий или не подписанный bin\\WinDivert64.sys, либо ошибка в аргументах стратегии.");
+            }
+        }
+        Err(e) => {
+            message.push_str(&format!(" Не удалось запустить winws.exe для проверки: {e}."));
+        }
+    }
+
+    // The service log and the driver state answer the two remaining cases.
+    if let Some(driver) = crate::win32::service_state("WinDivert").ok().flatten() {
+        message.push_str(&format!(" Драйвер WinDivert: состояние {driver}."));
+    } else {
+        message.push_str(" Драйвер WinDivert не зарегистрирован: установите пакет заново (bin\\WinDivert64.sys).");
+    }
+    if let Some(event) = recent_windivert_log() {
+        message.push_str(&format!(" Журнал Windows: {event}"));
+    }
+    message
+}
+
+/// Splits a `winws.exe` argument string the way the Windows command line parser does.
+///
+/// Quotes are removed and their content kept together, so a path with a space stays one argument;
+/// this is what the service itself receives, so the manual run reproduces it exactly.
+fn split_command_line(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut started = false;
+    for ch in args.chars() {
+        match ch {
+            '"' => {
+                in_quote = !in_quote;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quote => {
+                if started || !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started || !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Takes the last few lines of `winws.exe` output: the error is at the end, the banner at the start.
+fn collect_winws_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut lines: Vec<String> = String::from_utf8_lossy(stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(stderr).lines())
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    while lines.len() > 6 {
+        lines.remove(0);
+    }
+    let joined = lines.join(" | ");
+    if joined.chars().count() > 600 {
+        joined.chars().take(600).collect()
+    } else {
+        joined
+    }
+}
+
+/// Reads the newest "Application" log record about WinDivert or winws.
+///
+/// The service itself discards the child's output, but WinDivert reports its own failures to the
+/// Windows event log (unsigned driver, blocked by policy, service start failure). That message is
+/// usually the whole answer to "the strategy does not start", and it survives the process.
+fn recent_windivert_log() -> Option<String> {
+    let mut cmd = Command::new("powershell");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$e = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -like '*WinDivert*' -or $_.Message -like '*WinDivert*' -or $_.Message -like '*winws*' } | Select-Object -First 1; if ($e) { Write-Output ($e.TimeCreated.ToString('HH:mm:ss') + ' ' + ($e.Message -replace '\\s+', ' ')) }",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.chars().count() > 400 {
+        text.chars().take(400).collect()
+    } else {
+        text
+    })
+}
+
+/// Preset flags that make `winws` hand the client a fake TLS handshake instead of the server's.
+///
+/// Why they break phones and not the PC:
+///  * `--dpi-desync-fake-tls-mod=...sni=...` rewrites the injected ClientHello and, on some builds,
+///    the one that reaches the server - the certificate then no longer matches, and iOS/Safari
+///    reports "connection is not private" / `ERR_SSL_PROTOCOL_ERROR` while YouTube (a different
+///    profile/chain) keeps working;
+///  * `--dpi-desync-fooling=badseq` sends a deliberately wrong sequence number; the client stack
+///    tolerates it, a phone's does not always.
+///
+/// Returns the reason in plain words, or `None` when the preset only splits/fakes in a way that
+/// leaves the real handshake intact (ALT11, ALT12's `fake-tls-mod=none`, ALT2, ALT13...).
+pub fn tls_risk_of_args(args: &str) -> Option<String> {
+    let mut reasons: Vec<&str> = Vec::new();
+    if args.contains("fake-tls-mod=") {
+        let has_none_only = args
+            .match_indices("fake-tls-mod=")
+            .all(|(idx, _)| args[idx + "fake-tls-mod=".len()..].starts_with("none"));
+        if !has_none_only {
+            reasons.push("подмена ClientHello (fake-tls-mod)");
+        }
+    }
+    if args.contains("fooling=badseq") {
+        reasons.push("фальшивый номер последовательности (badseq)");
+    }
+    if args.contains("dpi-desync=multidisorder") {
+        reasons.push("переупорядочивание пакетов (multidisorder)");
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join(", "))
+    }
+}
+
+/// Short, human answer for the panel and the console.
+pub fn tls_risk_hint(reasons: &str) -> String {
+    format!(
+        "Стратегия может ломать TLS на телефонах и ТВ: {reasons}. На ПК и YouTube это обычно не видно, \
+         а на iPhone появляется ERR_SSL_PROTOCOL_ERROR. Если сайт не открывается на телефоне — выберите \
+         стратегию без «FAKE TLS AUTO», например ALT11."
+    )
+}
+
 /// Applies `settings` and installs/restarts the `zapret` Windows service with the selected strategy.
 pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> Result<String, String> {
     if !cfg!(windows) {
@@ -580,10 +841,21 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
     if parsed_args.contains("--dpi-desync-fooling=ts") {
         let _ = enable_tcp_timestamps();
     }
+    // Reported, not refused: the preset is the user's choice, but the consequence must be visible
+    // before they spend an evening debugging a phone.
+    if settings.warn_on_tls_risky_strategy {
+        if let Some(problems) = startup_risk_of_args(&parsed_args) {
+            eprintln!("[!] {}", startup_risk_hint(&problems));
+        }
+        if let Some(reasons) = tls_risk_of_args(&parsed_args) {
+            eprintln!("[!] {}", tls_risk_hint(&reasons));
+        }
+    }
 
     let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
 
-    if !menu::stop_zapret_service_gracefully() {
+    // The WinDivert driver is left in place: the next winws.exe reuses it.
+    if !menu::stop_zapret_service_only() {
         return Err("Не удалось остановить текущую службу Zapret перед перенастройкой.".to_string());
     }
     if !win32::configure_zapret_service(&full_bin_path) {
@@ -621,9 +893,12 @@ pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> R
     if !win32::service_wait_running("zapret", Duration::from_secs(12))
         && !win32::is_process_running("winws.exe")
     {
-        return Err(
-            "Служба Zapret не перешла в состояние RUNNING: winws.exe не запустился с этой стратегией. Проверьте драйвер WinDivert и файл стратегии.".to_string(),
-        );
+        return Err(strategy_failure_message(
+            base_dir,
+            &selected_name,
+            &winws_exe,
+            &parsed_args,
+        ));
     }
 
     Ok(selected_name)
@@ -1273,6 +1548,9 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
                 Some((0 | 267008, when)) => format!(
                     "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически. Последний запуск: {when} — успешно."
                 ),
+                // 267011 = 0x41303, "the task has not yet run": the logon simply has not happened
+                // since the task was created, which is not a failure.
+                Some((267011, _)) => "Задача Zapret_TV_Bridge создана. Она выполнится при следующем входе в Windows — сейчас она ещё ни разу не запускалась.".to_string(),
                 Some((code, when)) => format!(
                     "Задача Zapret_TV_Bridge есть, но последний запуск ({when}) завершился кодом {code}. Нажмите «Включить автозапуск», чтобы пересоздать задачу, и перезагрузитесь."
                 ),
@@ -1874,6 +2152,7 @@ mod tests {
             google_narrow_mode: false,
             hostlist_auto_enabled: true,
             domain_tracking_enabled: false,
+            warn_on_tls_risky_strategy: true,
         };
         assert_eq!(
             s.effective_game_ports(),
@@ -1891,6 +2170,108 @@ mod tests {
 
         s.game_filter_mode = GameFilterMode::Disabled;
         assert_eq!(s.effective_game_ports(), ("12".into(), "12".into()));
+    }
+
+    #[test]
+    fn risky_tls_presets_are_recognised_and_safe_ones_are_not() {
+        // FAKE TLS AUTO rewrites the handshake; ALT11 only splits, so it is treated as safe.
+        let risky = "--filter-tcp=443 --dpi-desync=fake,multidisorder --dpi-desync-fooling=badseq --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com";
+        let reasons = tls_risk_of_args(risky).expect("FAKE TLS AUTO must be flagged");
+        assert!(reasons.contains("fake-tls-mod"), "{reasons}");
+        assert!(reasons.contains("badseq"), "{reasons}");
+
+        let safe = "--filter-tcp=443 --dpi-desync=fake,multisplit --dpi-desync-split-seqovl=681 --dpi-desync-split-pos=1 --dpi-desync-fooling=ts --dpi-desync-repeats=8 --dpi-desync-fake-tls=\"bin/tls_clienthello_www_google_com.bin\"";
+        assert_eq!(tls_risk_of_args(safe), None);
+
+        // `fake-tls-mod=none` is not a rewrite, so ALT12 is fine.
+        let none_mod = "--dpi-desync=fake,multisplit --dpi-desync-fake-tls-mod=none";
+        assert_eq!(tls_risk_of_args(none_mod), None);
+        // ...but a mixed chain with a real rewrite is not.
+        assert!(tls_risk_of_args(
+            "--dpi-desync-fake-tls-mod=none --dpi-desync-fake-tls-mod=dupsid"
+        )
+        .is_some());
+
+        let hint = tls_risk_hint("badseq");
+        assert!(hint.contains("ERR_SSL_PROTOCOL_ERROR"));
+        assert!(hint.contains("ALT11"));
+    }
+
+    #[test]
+    fn tls_auto_preset_sends_a_plain_bang_to_winws() {
+        // `^!` in the batch preset is escaping for `!`, and `--dpi-desync-fake-tls=!` means "use the
+        // built-in fake". Handing winws.exe the literal `^!` makes it stop with "could not read ^!",
+        // which is why every FAKE TLS AUTO preset failed to start.
+        let dir = std::env::temp_dir().join(format!("ztb_caret_{:016x}", rand::random::<u64>()));
+        let lists = dir.join("lists");
+        std::fs::create_dir_all(&lists).unwrap();
+        let bat = dir.join("general (FAKE TLS AUTO).bat");
+        std::fs::write(
+            &bat,
+            "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443 ^\r\n\
+             --filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls=0x00000000 --dpi-desync-fake-tls=^! ^\r\n\
+             --dpi-desync-fake-tls-mod=rnd,dupsid --dpi-desync-fake-tls=^^x\r\n",
+        )
+        .unwrap();
+        let settings = ZapretSettings::default();
+        let args = build_strategy_args_with_settings(&dir, &bat, &dir, &lists, &settings).unwrap();
+        assert!(args.contains("--dpi-desync-fake-tls=!"), "{args}");
+        // No escape survives, except the one a doubled caret explicitly asks for.
+        assert!(!args.contains("^!"), "{args}");
+        // A doubled caret means a literal caret and must survive as one.
+        assert!(args.contains("--dpi-desync-fake-tls=^x"), "{args}");
+        // The real preset has no literal caret, so it must come out warning-free.
+        assert_eq!(
+            startup_risk_of_args("--dpi-desync-fake-tls=! --dpi-desync-fake-tls=0x00000000"),
+            None
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn escape_left_in_arguments_is_reported_as_unstartable() {
+        // The shape that reached winws.exe before the fix.
+        let broken = "--filter-tcp=443 --dpi-desync=fake --dpi-desync-fake-tls=^! --dpi-desync-fake-tls-mod=rnd";
+        let problems = startup_risk_of_args(broken).expect("must be flagged");
+        assert!(problems.contains("^"), "{problems}");
+        assert!(startup_risk_hint(&problems).contains("не запустится"));
+        // What the preset must produce after preprocessing.
+        assert_eq!(
+            startup_risk_of_args("--dpi-desync-fake-tls=! --dpi-desync-fake-tls=0x00000000"),
+            None
+        );
+        assert!(startup_risk_of_args("--dpi-desync-fake-tls= ").is_some());
+        assert!(startup_risk_of_args("--dpi-desync-fake-tls=").is_some());
+    }
+
+    #[test]
+    fn manual_winws_rerun_gets_the_same_arguments() {
+        // The failure report re-runs winws.exe to capture its message, so the split must reproduce
+        // exactly what the service received: quoted paths stay one argument, quotes disappear.
+        let args = "--wf-tcp=80,443 --hostlist=\"C:\\Zapret Folder\\lists\\list.txt\" --new --filter-tcp=443 --dpi-desync=fake";
+        let parts = split_command_line(args);
+        assert_eq!(
+            parts,
+            vec![
+                "--wf-tcp=80,443",
+                "--hostlist=C:\\Zapret Folder\\lists\\list.txt",
+                "--new",
+                "--filter-tcp=443",
+                "--dpi-desync=fake",
+            ]
+        );
+        assert!(split_command_line("   ").is_empty());
+    }
+
+    #[test]
+    fn winws_output_keeps_the_tail_and_is_bounded() {
+        let stdout = b"banner\nstart\n";
+        let stderr = b"error: couldn't open WinDivert64.sys\n";
+        let text = collect_winws_output(stdout, stderr);
+        assert!(text.contains("WinDivert64.sys"));
+        assert!(text.contains("banner"));
+        let long: Vec<u8> = (0..200).flat_map(|i| format!("line{i}\n").into_bytes()).collect();
+        assert!(collect_winws_output(&long, b"").chars().count() <= 600);
     }
 
     #[test]
@@ -1925,6 +2306,7 @@ mod tests {
             google_narrow_mode: true,
             hostlist_auto_enabled: true,
             domain_tracking_enabled: false,
+            warn_on_tls_risky_strategy: true,
         };
 
         let args =
