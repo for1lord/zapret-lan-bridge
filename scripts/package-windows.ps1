@@ -40,12 +40,15 @@ try {
 
     # Keep bundled tools, data and notices; replace all tracked runtime files with this checkout.
     Copy-Item -Path (Join-Path $base '*') -Destination $stage -Recurse -Force
-    $runtimeFiles = @('LICENSE', 'README.md', 'readme.txt', 'service.bat', 'fix_browsers.reg',
+    $runtimeFiles = @('LICENSE', 'README.md', 'service.bat', 'fix_browsers.reg',
         'restore_network_defaults.bat', 'stop_old_services.bat', 'update_hosts.bat',
         'nullsproxy.mobileconfig', 'supercell.mobileconfig', 'yandexdns.mobileconfig')
     foreach ($name in $runtimeFiles) {
         Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $stage -Force
     }
+    # readme.txt was replaced by README.md plus docs/; keep old bundles from shipping it.
+    Remove-Item -LiteralPath (Join-Path $stage 'readme.txt') -ErrorAction SilentlyContinue
+    Copy-Item -LiteralPath (Join-Path $repo 'docs') -Destination $stage -Recurse -Force
     foreach ($name in @('lists', 'presets')) {
         $dest = Join-Path $stage $name
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
