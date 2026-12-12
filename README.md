@@ -31,3 +31,5 @@
 ## Лицензия
 
 MIT, см. [LICENSE](LICENSE).
+
+Упрощение панели в v1.40.14 выполнено при участии [Codex](https://github.com/codex).
