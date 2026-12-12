@@ -384,29 +384,20 @@
         const pcHint = byId("zc-pc-proxy-hint");
         if (pcHint) {
           pcHint.textContent = data.pc_proxy_active
-            ? "Windows сейчас использует PAC: " + data.pc_proxy_pac_url
+            ? "PAC Windows: " + data.pc_proxy_pac_url
             : data.pc_proxy_enabled
               ? "Флаг включён, но Windows ещё не применил PAC (" +
                 data.pc_proxy_pac_url +
                 "). Сохраните настройки ещё раз."
-              : "Windows использует прямое подключение: трафик ПК идёт только через winws.exe.";
+              : "Windows подключается напрямую, без PAC.";
         }
         // 127.0.0.1 looks wrong next to a LAN IP, so spell out that it is the PC's own loopback
         // and that the same PAC is reachable on the LAN address as well.
-        const zipState = byId("zc-update-zip-state");
-        if (zipState) {
-          zipState.textContent = data.update_zip_available
-            ? "Найден архив: " + data.update_zip_available
-            : "Архив новее текущей версии не найден. Скачайте его из раздела Releases.";
-        }
-        if (byId("zc-btn-install-update")) {
-          byId("zc-btn-install-update").hidden = !data.update_zip_available;
-        }
         const autoState = byId("zc-autostart-state");
         if (autoState) {
           autoState.textContent = data.autostart_enabled
-            ? "Автозапуск включён: после перезагрузки шлюз стартует сам."
-            : "Автозапуск выключен: после перезагрузки шлюз не запустится автоматически.";
+            ? "Автозапуск включён."
+            : "Автозапуск выключен.";
         }
         if (byId("zc-btn-autostart")) {
           byId("zc-btn-autostart").hidden = !!data.autostart_enabled;
@@ -415,10 +406,7 @@
         if (pcLan) {
           const lan = data.pc_proxy_lan_url;
           pcLan.textContent = lan
-            ? "127.0.0.1 — это сам ПК (loopback): адрес работает при любом локальном IP " +
-              "и не сломается, если сеть сменится. Для телефона и телевизора используйте " +
-              lan +
-              "."
+            ? "PAC для телефона и ТВ: " + lan
             : "";
         }
         byId("zc-game-mode").value = data.settings.game_filter_mode || "all";

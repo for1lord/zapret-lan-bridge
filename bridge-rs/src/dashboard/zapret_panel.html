@@ -2,57 +2,56 @@
   <div class="panel-head">
     <span class="tile accent"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg></span>
     <div>
-      <h3 id="zapret-center-title">Управление Zapret и диагностика</h3>
-      <p>Стратегии, GameFilter, YouTube WS, списки IPSet, активные фейки и инструменты ПК</p>
+      <h3 id="zapret-center-title">Управление Zapret</h3>
     </div>
     <span class="badge" id="zc-service-badge">Загрузка…</span>
   </div>
 
   <div class="zc-tabs" role="tablist" aria-label="Разделы настроек Zapret">
-    <button type="button" class="zc-tab" data-zctab="main" aria-selected="true">Стратегия и режимы</button>
-    <button type="button" class="zc-tab" data-zctab="fakes" aria-selected="false">Активные фейки (.bin)</button>
-    <button type="button" class="zc-tab" data-zctab="diag" aria-selected="false">Проверка и диагностика</button>
-    <button type="button" class="zc-tab" data-zctab="tools" aria-selected="false">Инструменты системы</button>
+    <button type="button" class="zc-tab" data-zctab="main" aria-selected="true">Стратегия и фильтры</button>
+    <button type="button" class="zc-tab" data-zctab="fakes" aria-selected="false">Шаблоны UDP</button>
+    <button type="button" class="zc-tab" data-zctab="diag" aria-selected="false">Диагностика</button>
+    <button type="button" class="zc-tab" data-zctab="tools" aria-selected="false">Инструменты ПК</button>
   </div>
 
   <div class="zc-pane" id="zc-pane-main">
     <form id="zc-settings-form" class="zc-grid">
       <div class="zc-card">
-        <h4>Профиль стратегии и фильтрация списков</h4>
-        <label class="zc-label">Стратегия Zapret (папка <code>presets</code>)
+        <h4>Настройки Zapret</h4>
+        <label class="zc-label">Стратегия
           <select id="zc-strategy"></select>
         </label>
-        <label class="zc-label">Режим списка IPSet (<code>winws.exe</code>)
+        <label class="zc-label">Фильтр IPSet
           <select id="zc-ipset-mode">
-            <option value="loaded">Loaded — точечные подсети CDN (Cloudflare, Discord, Telegram)</option>
-            <option value="none">None — только по списку доменов (отключить IPSet)</option>
-            <option value="any">Any — применять ко всем внешним IP (0.0.0.0/0)</option>
+            <option value="loaded">Только подсети из списка IPSet</option>
+            <option value="none">Только домены (без IPSet)</option>
+            <option value="any">Все внешние IP-адреса</option>
           </select>
         </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-youtube-ws">
-          <span><strong>YouTube WS</strong> — кеширование имён хостов и нарезка окна ServerHello (<code>--ipcache-hostname=1 --wssize=1:6</code>)</span>
+          <span><strong>YouTube WS</strong> — кэшировать имена хостов и уменьшать окно ServerHello</span>
         </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-google-narrow">
-          <span><strong>Узкий список Google</strong> — исключить <code>google.com</code> и <code>gstatic.com</code> из десинхронизации ПК (без влияния на <code>/proxy.pac</code>)</span>
+          <span><strong>Узкий список Google</strong> — исключить google.com и gstatic.com на ПК. PAC не изменится.</span>
         </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-hostlist-auto" checked>
-          <span><strong>Автообнаружение доменов на ПК</strong> — автоматически записывать недоступные домены в <code>list-general-user.txt</code> с учётом исключений (<code>--hostlist-auto</code>)</span>
+          <span><strong>Автообнаружение доменов на ПК</strong> — добавлять недоступные сайты в <code>list-general-user.txt</code> с учётом исключений.</span>
         </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-domain-tracking">
-          <span><strong>Отслеживание доменов</strong> — вести список «Запросы устройств» (кто какой сайт запрашивал, через прокси или напрямую). На каждый запрос тратится немного CPU и памяти, поэтому по умолчанию выключено; включайте, когда нужно разобраться, почему сайт не открывается на телефоне</span>
+          <span><strong>Отслеживание доменов</strong> — записывать устройства, сайты и маршруты в «Запросы устройств».</span>
         </label>
         <p class="zc-hint" id="zc-tls-risk" hidden></p>
         <label class="zc-check">
           <input type="checkbox" id="zc-warn-tls">
-          <span><strong>Предупреждать о проблемных стратегиях</strong> — если аргументы пресета не дадут <code>winws.exe</code> запуститься (например, потеряно значение вроде <code>^!</code>), или если пресет подменит рукопожатие (<code>fake-tls-mod</code>, <code>badseq</code>) и телефон получит <code>ERR_SSL_PROTOCOL_ERROR</code>, — показать предупреждение</span>
+          <span><strong>Предупреждать о проблемных стратегиях</strong> — сообщать о риске сбоя запуска или ошибки TLS.</span>
         </label>
         <label class="zc-check">
           <input type="checkbox" id="zc-pc-proxy">
-          <span><strong>Проводить трафик ПК через шлюз</strong> — включить для Windows тот же PAC <code id="zc-pc-proxy-url">http://127.0.0.1:8080/proxy.pac</code>, что настроен на телефоне и телевизоре. ПК начнёт использовать resolver шлюза (DoH) и общий список правил, поэтому поддомены перестанут отваливаться, когда основная страница уже загрузилась. Телефон и телевизор берут тот же список правил из PAC: после добавления нового сайта перезагрузите на них профиль/ссылку PAC, иначе новое правило до них не доедет</span>
+          <span><strong>Проводить трафик ПК через шлюз</strong> — использовать PAC <code id="zc-pc-proxy-url">http://127.0.0.1:8080/proxy.pac</code>. После изменения правил обновите PAC на телефоне и ТВ.</span>
         </label>
         <p class="zc-hint" id="zc-pc-proxy-hint"></p>
         <p class="zc-hint" id="zc-pc-proxy-lan"></p>
@@ -62,7 +61,7 @@
         <h4>Игровой фильтр (GameFilter)</h4>
         <label class="zc-label">Режим игровых портов
           <select id="zc-game-mode">
-            <option value="all">TCP + UDP (включён полностью)</option>
+            <option value="all">TCP и UDP</option>
             <option value="tcp">Только TCP</option>
             <option value="udp">Только UDP</option>
             <option value="disabled">Отключён</option>
@@ -81,8 +80,8 @@
       </div>
 
       <div class="zc-actions-bar">
-        <button type="submit" class="button primary" id="zc-btn-apply">Сохранить и применить к службе Zapret</button>
-        <button type="button" class="button secondary" id="zc-btn-save-only">Только сохранить профиль</button>
+        <button type="submit" class="button primary" id="zc-btn-apply">Сохранить и перезапустить Zapret</button>
+        <button type="button" class="button secondary" id="zc-btn-save-only">Только сохранить</button>
         <button type="button" class="button secondary" id="zc-btn-stop">Остановить службу Zapret</button>
       </div>
     </form>
@@ -92,12 +91,11 @@
   <div class="zc-pane" id="zc-pane-fakes" hidden>
     <div class="zc-grid">
       <div class="zc-card">
-        <h4>Подмена активных UDP-шаблонов</h4>
-        <p class="hint">Выберите бинарный слепок из папки <code>bin/</code> для замены <code>ACTIVE_DISCORD_UDP.bin</code> и <code>ACTIVE_GAME_UDP.bin</code>.</p>
-        <label class="zc-label">Шаблон для Discord Voice / STUN (<code>ACTIVE_DISCORD_UDP.bin</code>)
+        <h4>Шаблоны UDP</h4>
+        <label class="zc-label">Discord Voice / STUN
           <select id="zc-fake-discord"></select>
         </label>
-        <label class="zc-label">Шаблон для игровых протоколов (<code>ACTIVE_GAME_UDP.bin</code>)
+        <label class="zc-label">Игры
           <select id="zc-fake-game"></select>
         </label>
         <div class="zc-presets">
@@ -106,7 +104,7 @@
         <p class="hint" id="zc-fakes-status" role="status"></p>
       </div>
       <div class="zc-card">
-        <h4>Доступные пакеты в папке <code>bin/</code></h4>
+        <h4>Файлы в <code>bin/</code></h4>
         <ul class="zc-blob-list" id="zc-blob-list"></ul>
       </div>
     </div>
@@ -116,19 +114,19 @@
     <div class="zc-grid">
       <div class="zc-card">
         <div class="zc-row-between">
-          <h4>Прямой тест соединений (без системного прокси)</h4>
+          <h4>Соединение без прокси</h4>
           <button type="button" class="button primary zc-mini" id="zc-btn-probe">Запустить тест</button>
         </div>
-        <p class="hint">Проверяет прямой TCP + TLS 1.2/1.3 рукопожатие и HTTP-ответ до узлов YouTube, Discord, Google и Cloudflare.</p>
-        <div class="zc-probe-list" id="zc-probe-results"><p class="hint">Нажмите «Запустить тест» для проверки доступности узлов.</p></div>
+        <p class="hint">Проверка TCP, TLS и HTTP для YouTube, Discord, Google и Cloudflare.</p>
+        <div class="zc-probe-list" id="zc-probe-results"></div>
       </div>
 
       <div class="zc-card">
         <div class="zc-row-between">
-          <h4>Диагностика среды и конфликтов</h4>
-          <button type="button" class="button secondary zc-mini" id="zc-btn-diag">Обновить проверку</button>
+          <h4>Конфликты в Windows</h4>
+          <button type="button" class="button secondary zc-mini" id="zc-btn-diag">Проверить</button>
         </div>
-        <p class="hint">Поиск конфликтующих драйверов (AdGuard, Killer, SmartByte, Check Point, HappService, GoodbyeDPI), BFE и TCP Timestamps.</p>
+        <p class="hint">Проверка драйверов, службы BFE и TCP Timestamps.</p>
         <div class="zc-diag-list" id="zc-diag-results"></div>
       </div>
     </div>
@@ -137,40 +135,34 @@
   <div class="zc-pane" id="zc-pane-tools" hidden>
     <div class="zc-tools-grid">
       <div class="zc-card">
-        <h4>Системный файл Windows <code>hosts</code></h4>
-        <p class="hint">Прописывает актуальные IP-адреса для Discord (CDN, обновления, медиа), Telegram Web/Desktop и BattlEye со сбросом DNS-кэша.</p>
-        <button type="button" class="button secondary" data-zctool="update_hosts">Обновить записи hosts + Flush DNS</button>
+        <h4>Файл hosts</h4>
+        <p class="hint">Обновляет IP для Discord, Telegram и BattlEye. Сбрасывает кэш DNS.</p>
+        <button type="button" class="button secondary" data-zctool="update_hosts">Обновить hosts</button>
       </div>
       <div class="zc-card">
-        <h4>Очистка кэша клиентов Discord</h4>
-        <p class="hint">Закрывает клиент и очищает разделы <code>Cache</code>, <code>Code Cache</code> и <code>GPUCache</code> в версиях Stable, PTB, Canary и Development.</p>
+        <h4>Кэш Discord</h4>
+        <p class="hint">Закрывает Discord и очищает кэш всех версий клиента.</p>
         <button type="button" class="button secondary" data-zctool="clear_discord_cache">Очистить кэш Discord</button>
       </div>
       <div class="zc-card">
-        <h4>Глобальные метки TCP Timestamps</h4>
-        <p class="hint">Включает параметр <code>netsh interface tcp set global timestamps=enabled</code>, нужный стратегиям с модификатором <code>ts</code>.</p>
+        <h4>Метки времени TCP</h4>
+        <p class="hint">Нужны для стратегий с параметром <code>ts</code>. Настройка действует на весь ПК.</p>
         <button type="button" class="button secondary" data-zctool="enable_tcp_timestamps">Включить TCP Timestamps</button>
       </div>
       <div class="zc-card">
         <h4>Доступ с телефона и телевизора</h4>
-        <p class="hint">Если на телефоне не открывается даже адрес шлюза или PAC не загружается, значит Windows блокирует входящие: правило брандмауэра должно действовать и для «общедоступной» сети, а не только для «частной».</p>
+        <p class="hint">Разрешает подключения из локальной сети в частных и общедоступных сетях Windows.</p>
         <button type="button" class="button secondary" data-zctool="open_firewall">Открыть порты 8080/1080/1443</button>
       </div>
       <div class="zc-card">
-        <h4>Установка скачанного обновления</h4>
-        <p class="hint">Если вы уже скачали <code>zapret-lan-bridge-v*.zip</code>, распаковывать его вручную не нужно: установщик сам остановит службу и шлюз, заменит файлы и запустит новую версию. Архив ищется в папке программы, «Загрузках», «Рабочем столе», «Документах» и во временной папке — путь указывать не требуется.</p>
-        <p class="hint" id="zc-update-zip-state"></p>
-        <button type="button" class="button secondary" data-zctool="install_update" id="zc-btn-install-update">Установить найденный архив</button>
-      </div>
-      <div class="zc-card">
         <h4>Автозапуск при входе в Windows</h4>
-        <p class="hint">Создаёт задачу Планировщика <code>Zapret_TV_Bridge</code>. Без неё после перезагрузки шлюз не поднимается сам: панель, PAC и прокси на 8080 остаются недоступны.</p>
+        <p class="hint">Создаёт задачу <code>Zapret_TV_Bridge</code> в Планировщике Windows.</p>
         <p class="hint" id="zc-autostart-state"></p>
         <button type="button" class="button secondary" data-zctool="enable_autostart" id="zc-btn-autostart">Включить автозапуск</button>
       </div>
       <div class="zc-card">
         <h4>Синхронизация базы доменов</h4>
-        <p class="hint">Объединяет упакованную базу маршрутизации со списками <code>lists/list-general.txt</code> и перезапускает службу Zapret.</p>
+        <p class="hint">Объединяет базу с <code>lists/list-general.txt</code> и перезапускает Zapret.</p>
         <button type="button" class="button secondary" data-zctool="sync_rules">Синхронизировать списки</button>
       </div>
     </div>

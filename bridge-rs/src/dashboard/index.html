@@ -31,8 +31,8 @@
     <a class="brand" href="#overview" aria-label="Zapret Bridge"><svg class="icon" aria-hidden="true"><use href="#i-logo"/></svg></a>
     <div class="rail-items">
       <a class="rail-link" href="#overview" aria-current="location"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg><span>Обзор</span></a>
-      <a class="rail-link" href="#connect"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>Доступ</span></a>
-      <a class="rail-link" href="#apps"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg><span>Сервисы</span></a>
+      <a class="rail-link" href="#connect"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>Прокси</span></a>
+      <a class="rail-link" href="#apps"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg><span>Telegram</span></a>
       <a class="rail-link" href="#zapret-center"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg><span>Zapret</span></a>
       <a class="rail-link" href="#rules"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span>Правила</span></a>
     </div>
@@ -55,7 +55,6 @@
       <div class="stage-copy">
         <div class="eyebrow stage-label"><span class="status-line"></span> ЦЕНТР УПРАВЛЕНИЯ</div>
         <h1 id="stage-title">Локальный<br> шлюз</h1>
-        <p>Подключайте устройства и проверяйте состояние прокси из одной панели.</p>
         <div class="stage-address"><span>АДРЕС ШЛЮЗА</span><code id="address">@@ADDRESS@@</code><button class="icon-button" type="button" data-copy="address" aria-label="Копировать адрес шлюза"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div>
       </div>
       <div class="topology" aria-hidden="true">
@@ -81,19 +80,19 @@
       <span><i class="dot @@TG@@" data-mirror="cnt-tg" role="img" aria-label="@@TG_TEXT@@"></i> Telegram</span>
     </div>
     <p class="notice" id="update-banner" @@UPDATE_HIDDEN@@>Доступна версия <strong id="update-version">@@UPDATE@@</strong>. Обновление — пункт 9 меню <code>service.bat</code>.</p>
-    <div class="section-head"><div><div class="eyebrow">НАСТРОЙКА УСТРОЙСТВ</div><h2>Подключения</h2></div><span class="section-meta"><code>HTTP · PAC · MTPROTO</code></span></div>
+    <div class="section-head"><h2>Настройка устройств</h2></div>
     <div class="inspectors">
-      <section class="panel inspector" id="connect"><div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg></span><div><h3>Прокси для устройств</h3><p>Smart TV, телефоны и ПК</p></div></div>
+      <section class="panel inspector" id="connect"><div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-screen"/></svg></span><div><h3>Прокси для устройств</h3></div></div>
         <div class="field"><label>Ручная настройка · HTTP</label><div class="readout"><code id="http-address">@@ADDRESS@@</code><button class="icon-button" type="button" data-copy="http-address" aria-label="Копировать HTTP-адрес"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div></div>
         <div class="field"><label>Автонастройка · PAC</label><div class="readout"><code id="pac-address">http://@@ADDRESS@@/proxy.pac</code><button class="icon-button" type="button" data-copy="pac-address" aria-label="Копировать ссылку PAC"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div></div>
-        <p class="hint">Укажите адрес и порт в настройках прокси или вставьте PAC-ссылку в поле автоматической настройки.</p>
+        <p class="hint">Для ручной настройки укажите адрес и порт. Для автоматической вставьте ссылку PAC.</p>
         <div class="field"><label>Запросы устройств</label><ul id="peer-requests" class="rules"><li>Пока нет запросов через шлюз</li></ul></div>
-        <p class="hint" id="peer-hint">Здесь видно, доходят ли до шлюза запросы с телефона или телевизора: имя сайта, число запросов, ушло ли оно через прокси, сколько байт ушло и вернулось и чем шлюз ответил («открыл туннель», «403: заблокировано шлюзом», «502: не достучался»). Если нужного сайта тут нет, значит устройство не использует шлюз для этого сайта.</p>
+        <p class="hint" id="peer-hint">Для записи запросов включите «Отслеживание доменов» на ПК в разделе «Zapret».</p>
       </section>
       <section class="panel inspector" id="apps"><div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg></span><div><h3>Telegram</h3><p>Прокси MTProto</p></div></div>
         @@TELEGRAM@@
       </section>
-      <section class="panel inspector" id="profiles"><div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span><div><h3>Профили DNS</h3><p>Safari и игры Supercell</p></div></div>
+      <section class="panel inspector" id="profiles"><div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></span><div><h3>Профили DNS</h3></div></div>
         <p class="hint">Clash Royale &amp; Brawl Stars</p>
         <div class="segments" aria-label="Платформа"><button id="sc-tab-android" data-platform="android" type="button" aria-controls="sc-pane-android" aria-pressed="true">Android</button><button id="sc-tab-ios" data-platform="ios" type="button" aria-controls="sc-pane-ios" aria-pressed="false">iOS</button></div>
         <div id="sc-pane-android" class="platform"><div class="readout"><code id="dns-nulls">dns.nullsproxy.com</code><button class="icon-button" type="button" data-copy="dns-nulls" aria-label="Копировать Null's DNS"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div><div class="readout"><code id="dns-comss">dns.comss.one</code><button class="icon-button" type="button" data-copy="dns-comss" aria-label="Копировать COMSS DNS"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></button></div><p class="hint">В настройках Android откройте «Частный DNS» и укажите один из хостов.</p></div>
@@ -103,7 +102,7 @@
     </div>
     @@ZAPRET_PANEL@@
     <section class="panel rules" id="rules" aria-labelledby="rules-title">
-      <div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></span><div><h3 id="rules-title">Правила маршрутизации</h3><p>Пользовательские домены</p></div></div>
+      <div class="panel-head"><span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></span><div><h3 id="rules-title">Правила маршрутизации</h3></div></div>
       @@RULE_FORM@@
       <p class="hint" id="rule-status" role="status">Загрузка правил…</p>
       <div class="rule-lists" id="rules-list" hidden><div><h4>Через прокси</h4><ul id="rules-target"></ul></div><div><h4>Напрямую</h4><ul id="rules-exclude"></ul></div></div>

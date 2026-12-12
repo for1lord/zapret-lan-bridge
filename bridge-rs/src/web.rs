@@ -1710,7 +1710,7 @@ fn render_dashboard_html(
     let address = escape_html(&format!("{host}:{proxy_port}"));
     let tg_secret = crate::menu::format_telegram_secret(tg_secret);
     let telegram = if tg_secret.is_empty() {
-        String::from("<p class=\"hint\">Ссылка недоступна. Откройте панель по адресу шлюза в локальной сети и проверьте настройки Telegram в меню программы.</p>")
+        String::from("<p class=\"hint\">Ссылка недоступна. Проверьте адрес шлюза и настройки Telegram.</p>")
     } else {
         let port = contours.tg_port;
         let server = host.trim_matches(['[', ']']).replace(':', "%3A");
@@ -1726,12 +1726,12 @@ fn render_dashboard_html(
     let rule_form = if can_edit {
         include_str!("dashboard/rules.html")
     } else {
-        "<p class=\"hint\">Только просмотр с внешнего устройства. Добавлять правила можно прямо на этой же панели, открыв её в браузере на самом ПК со шлюзом.</p>"
+        "<p class=\"hint\">Менять правила можно только на ПК со шлюзом.</p>"
     };
     let zapret_panel = if can_edit {
         include_str!("dashboard/zapret_panel.html")
     } else {
-        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret и диагностика</h3><p>Стратегии, GameFilter, YouTube WS, списки IPSet и системные инструменты</p></div></div><p class=\"hint\">Режим просмотра с другого устройства в сети. Чтобы менять стратегии и системные параметры, откройте этот же адрес в браузере на самом компьютере со шлюзом.</p></section>"
+        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret</h3></div></div><p class=\"hint\">Для настройки и диагностики откройте панель на ПК со шлюзом.</p></section>"
     };
     let state = |active| if active { "up" } else { "" };
     let state_text = |active| {
