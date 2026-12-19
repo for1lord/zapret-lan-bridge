@@ -24,6 +24,9 @@ jobs:
           $code = $LASTEXITCODE
           if ($code -ne 0) { Get-Content t.log | Select-String -Pattern 'error\[|error:|panicked|--> ' | ForEach-Object { Write-Output "::error title=t::$($_.Line)" } }
           exit $code
+      - name: Compile integration tests
+        # Unit tests above skip tests/*.rs; compile them so they cannot stop building unnoticed.
+        run: cargo test --locked --no-run --tests
       - name: Build Windows x64 executable
         env:
           RUSTFLAGS: -C target-feature=+crt-static
