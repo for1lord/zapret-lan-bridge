@@ -722,6 +722,7 @@ async fn test_empirical_health_and_telemetry_accuracy() {
         bytes_remote_to_client: 0,
         errors_count: 0,
         uptime_seconds: 0,
+        peers: Vec::new(),
     };
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(30)).await;
