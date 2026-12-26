@@ -48,9 +48,11 @@ jobs:
           $socks = Reserve-Port
           $tg = Reserve-Port
           $httpPort = $http.LocalEndpoint.Port
+          $socksPort = $socks.LocalEndpoint.Port
+          $tgPort = $tg.LocalEndpoint.Port
           $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$httpPort"
-          $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($socks.LocalEndpoint.Port)"
-          $env:BRIDGE_TG_ADDR = "127.0.0.1:$($tg.LocalEndpoint.Port)"
+          $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$socksPort"
+          $env:BRIDGE_TG_ADDR = "127.0.0.1:$tgPort"
           $tg.Stop()
           $http.Stop()
           $legacyPid = $null
@@ -69,7 +71,7 @@ jobs:
             $status = Invoke-RestMethod "http://127.0.0.1:$httpPort/api/status" -TimeoutSec 5
             if (!$status.contours.socks5_active) { throw 'SOCKS5 did not open after enabling from the panel' }
             $probe = [System.Net.Sockets.TcpClient]::new()
-            try { $probe.Connect('127.0.0.1', $socks.LocalEndpoint.Port) } finally { $probe.Dispose() }
+            try { $probe.Connect('127.0.0.1', $socksPort) } finally { $probe.Dispose() }
             $disabled = Invoke-RestMethod "http://127.0.0.1:$httpPort/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"socks5","enabled":false}' -TimeoutSec 10
             if (!$disabled.ok) { throw 'Could not disable SOCKS5 from the panel API' }
             & $exe --stop
