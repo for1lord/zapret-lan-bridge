@@ -1,3 +1,4 @@
+use crate::runtime::{self, RuntimeConfig};
 use crate::{pac, win32};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,6 +26,23 @@ pub fn is_admin() -> bool {
     {
         true
     }
+}
+
+/// Effective runtime configuration for CLI commands; invalid config falls back to defaults with a notice.
+pub fn menu_runtime_config(base_dir: &Path) -> RuntimeConfig {
+    RuntimeConfig::resolve(base_dir).unwrap_or_else(|error| {
+        eprintln!("[!] {error}");
+        RuntimeConfig::defaults(base_dir)
+    })
+}
+
+fn local_components_json(base_dir: &Path) -> Option<serde_json::Value> {
+    let config = RuntimeConfig::resolve(base_dir).ok()?;
+    let (status, body) = runtime::local_api_request(&config, "GET", "/api/components", None).ok()?;
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_str(&body).ok()
 }
 
 /// Reruns current executable with Administrator privileges via UAC if not already elevated.
@@ -138,28 +156,6 @@ pub fn stop_recorded_process(pid_file: &Path, candidates: &[PathBuf]) -> bool {
             false
         }
     }
-}
-
-/// Checks whether Telegram Proxy (builtin or tgwsproxy) is active on the configured port.
-pub fn is_tg_proxy_running_on_port(base_dir: &Path, tg_port: u16) -> (bool, Option<u32>) {
-    let pid_file = base_dir.join("tg_proxy.pid");
-    if let Some(pid) =
-        read_pid(&pid_file).filter(|&pid| win32::process_matches(pid, &tg_exe_candidates(base_dir)))
-    {
-        return (true, Some(pid));
-    }
-
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], tg_port));
-    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).is_ok() {
-        return (true, None);
-    }
-
-    (false, None)
-}
-
-/// Checks whether Telegram Proxy (tgwsproxy) is running (via PID file or port 1443 probe).
-pub fn is_tg_proxy_running(base_dir: &Path) -> (bool, Option<u32>) {
-    is_tg_proxy_running_on_port(base_dir, 1443)
 }
 
 /// Formats a raw Telegram secret (`32 hex`, `dd...`, or `ee...` FakeTLS masking secret) for `tg://proxy` links.
@@ -730,18 +726,16 @@ fn collapse_ws_preserve_quotes(input: &str) -> String {
 
 /// Main Interactive Console Manager for Zapret & TV Bridge.
 pub fn run_interactive_menu(base_dir: &PathBuf) {
-    // Automatically ensure Zapret service is running if registered
-    sync_zapret_service_for_base_dir(base_dir);
     crate::updater::trigger_background_update_check();
 
     loop {
         // Clear console screen on Windows
         let _ = Command::new("cmd").args(&["/c", "cls"]).status();
 
-        let (zapret_running, zapret_strat) = get_zapret_service_status();
-        let zapret_label = if zapret_running {
-            if !zapret_strat.is_empty() {
-                format!("[RUNNING - {}]", zapret_strat)
+        let (bridge_running, bridge_pid) = is_bridge_running(base_dir);
+        let bridge_label = if bridge_running {
+            if let Some(pid) = bridge_pid {
+                format!("[RUNNING - PID: {}]", pid)
             } else {
                 "[RUNNING]".to_string()
             }
@@ -749,19 +743,10 @@ pub fn run_interactive_menu(base_dir: &PathBuf) {
             "[STOPPED]".to_string()
         };
 
-        let (bridge_running, bridge_pid) = is_bridge_running(base_dir);
-        let bridge_label = if bridge_running {
-            if let Some(pid) = bridge_pid {
-                format!("[RUNNING - PID: {}]", pid)
-            } else {
-                "[RUNNING - Active on :8080]".to_string()
-            }
-        } else {
-            "[STOPPED]".to_string()
-        };
-
+        let config = menu_runtime_config(base_dir);
+        let ports = config.ports();
         let local_ip = pac::get_local_ip();
-        let host_port = format!("{}:8080", local_ip);
+        let host_port = format!("{}:{}", local_ip, ports.http);
 
         let secret_file = base_dir.join("tg_secret.txt");
         let tg_secret = std::fs::read_to_string(&secret_file)
@@ -790,30 +775,26 @@ pub fn run_interactive_menu(base_dir: &PathBuf) {
             );
             println!("  --------------------------------------------------");
         }
-        println!("  Служба Zapret:         {}", zapret_label);
-        println!("  Шлюз для ТВ/Мобильных: {}", bridge_label);
+        println!("  Единый процесс шлюза:  {}", bridge_label);
         if bridge_running {
-            println!("  Адрес шлюза:           http://{}/", host_port);
+            println!(
+                "  Адрес шлюза:           http://{}/",
+                host_port
+            );
             println!("  PAC URL:               http://{}/proxy.pac", host_port);
-            println!("  Smart TV:              IP {}  Port 8080", local_ip);
+            println!("  Smart TV:              IP {}  Port {}", local_ip, ports.http);
             if !tg_secret.is_empty() {
                 let link_secret = format_telegram_secret(&tg_secret);
-                let (tg_running, tg_pid) = is_tg_proxy_running(base_dir);
-                let tg_tag = if tg_running {
-                    if let Some(p) = tg_pid {
-                        format!(" [PID: {}]", p)
-                    } else {
-                        "".to_string()
-                    }
-                } else {
-                    " [STOPPED]".to_string()
-                };
                 println!(
-                    "  Telegram (tgwsproxy):  tg://proxy?server={}&port=1443&secret={}{}",
-                    local_ip, link_secret, tg_tag
+                    "  Telegram (встроенный): tg://proxy?server={}&port={}&secret={}",
+                    local_ip, ports.telegram, link_secret
                 );
             }
         }
+        println!(
+            "  Порты:                 HTTP {}, SOCKS5 {}, Telegram {}",
+            ports.http, ports.socks5, ports.telegram
+        );
         println!("  Папка программы:       {}", base_dir.display());
         println!("  --------------------------------------------------");
         println!();
@@ -890,23 +871,20 @@ pub fn run_interactive_menu(base_dir: &PathBuf) {
     }
 }
 
-/// Installs Zapret service with selected strategy preset, starts Bridge daemon, and applies firewall rules.
+/// Installs the bridge with a selected Zapret strategy, starts the single process,
+/// and applies firewall rules for the configured ports.
 pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
     if !is_admin() {
-        println!("\n[!] Ошибка: Для установки служб требуются права Администратора.");
+        println!("\n[!] Ошибка: Для установки шлюза требуются права Администратора.");
         return false;
     }
 
-    let success = cmd_install_strategy(base_dir, chosen_strategy);
-    if !success {
+    if !cmd_install_strategy(base_dir, chosen_strategy) {
         return false;
     }
 
-    // The daemon loads the same registry value and would answer this question on its own, but by then
-    // the answer is only in a log: asking the SCM again after the start reports what really happened,
-    // and a stopped service here would otherwise be discovered by the user, not by us.
-    println!("\n[*] Перезапуск локального шлюза для Smart TV и мобильных устройств...");
-    if !cmd_stop(base_dir) || !cmd_start(base_dir) || !cmd_firewall() {
+    println!("\n[*] Запуск единого процесса шлюза для Smart TV и мобильных устройств...");
+    if !cmd_stop(base_dir) || !cmd_start(base_dir) || !cmd_firewall_for(base_dir) {
         eprintln!(
             "[!] Установка завершена не полностью. Проверьте ошибки выше и повторите запуск."
         );
@@ -916,87 +894,47 @@ pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
     // and an enabled PC PAC would then point at a dead proxy.
     if !cmd_startup(true, base_dir) {
         eprintln!(
-            "[!] Служба и шлюз запущены, но задачу автозапуска создать не удалось.\
+            "[!] Шлюз запущен, но задачу автозапуска создать не удалось.\
              Повторите: ZapretTVBridge.exe --startup-enable"
         );
         return false;
     }
-    let (zapret_running, strategy) = get_zapret_service_status();
-    if zapret_running {
-        println!("[+] Служба Zapret и шлюз запущены, входящие правила для частной сети добавлены.");
+    let (bridge_running, _) = is_bridge_running(base_dir);
+    let zapret_active = local_components_json(base_dir)
+        .and_then(|json| {
+            json["components"]
+                .as_array()?
+                .iter()
+                .find(|item| item["id"] == "zapret")
+                .map(|item| item["active"].as_bool().unwrap_or(false))
+        })
+        .unwrap_or(false);
+    if bridge_running && zapret_active {
+        println!(
+            "[+] Единый процесс шлюза и движок Zapret запущены, входящие правила добавлены."
+        );
         cmd_status(base_dir);
         return true;
     }
-
-    // Do not report a configuration that is not running: print the status (which shows the truth)
-    // and name the one command that reproduces the failure in full.
+    if bridge_running {
+        eprintln!(
+            "[!] Шлюз запущен, но движок Zapret не активен. Откройте панель или проверьте tv_proxy.log."
+        );
+        cmd_status(base_dir);
+        return false;
+    }
     eprintln!(
-        "[!] Служба Zapret не работает{}, хотя стратегия была применена.\
-         Запустите ZapretTVBridge.exe --status для подробностей.",
-        if strategy.is_empty() {
-            String::new()
-        } else {
-            format!(" (стратегия [{strategy}])")
-        }
+        "[!] Шлюз не запустился. Запустите ZapretTVBridge.exe --status для подробностей."
     );
     cmd_status(base_dir);
     false
 }
 
-/// Ensures Zapret service is running if installed in the system.
-pub fn ensure_zapret_service_running() -> bool {
-    let (running, _) = get_zapret_service_status();
-    if running {
-        return true;
-    }
-    let _ = win32::service_start("zapret");
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let (running_after, _) = get_zapret_service_status();
-    running_after
-}
-
-/// Ensures the installed `zapret` Windows service belong to this `base_dir` and matches
-/// `ZapretSettings` (e.g. migrating an already-installed service to `--hostlist-auto` on startup).
-pub fn sync_zapret_service_for_base_dir(base_dir: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        if is_admin() {
-            let mut settings = crate::zapret_ctl::ZapretSettings::load(base_dir);
-            if let Some(image_path) = win32::reg_get_sz(
-                win32::HKEY_LOCAL_MACHINE,
-                r"System\CurrentControlSet\Services\zapret",
-                "ImagePath",
-            ) {
-                let winws_candidates = [
-                    base_dir.join("bin").join("winws.exe"),
-                    base_dir.join("winws.exe"),
-                ];
-                let image_low = image_path.to_lowercase();
-                let owned_by_base = winws_candidates.iter().any(|cand| {
-                    cand.exists()
-                        && image_low.contains(&cand.to_string_lossy().to_lowercase())
-                });
-                let has_auto = image_low.contains("--hostlist-auto=");
-                // Upgrade an existing service to `--hostlist-auto`, and also roll it back when the
-                // user disabled automatic discovery, so the saved setting always matches the SCM.
-                let needs_auto_sync = settings.hostlist_auto_enabled != has_auto
-                    && image_low.contains("list-general-user.txt");
-                if owned_by_base && needs_auto_sync {
-                    if crate::zapret_ctl::apply_zapret_service(base_dir, &mut settings).is_ok() {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    let _ = base_dir;
-    ensure_zapret_service_running()
-}
-
-/// Discovers strategies, prompts or selects one, configures Windows service zapret, and starts it.
+/// Discovers a strategy, validates its arguments and saves it for the managed DPI child.
+/// The actual winws.exe process is started by the single bridge process.
 pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
-    if !cfg!(windows) || !is_admin() {
-        println!("\n[!] Для установки системной службы нужны Windows и права администратора.");
+    if !cfg!(windows) {
+        println!("\n[!] Для установки движка Zapret нужна Windows.");
         return false;
     }
 
@@ -1030,7 +968,7 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
 
     if selected_bat.as_os_str().is_empty() {
         println!("\n  ==================================================");
-        println!("  ВЫБОР СТРАТЕГИИ ZAPRET ДЛЯ УСТАНОВКИ СЛУЖБЫ");
+        println!("  ВЫБОР СТРАТЕГИИ ZAPRET ДЛЯ УСТАНОВКИ");
         println!("  ==================================================");
         for (i, (name, _)) in strategies.iter().enumerate() {
             println!("     {:2}. {}", i + 1, name);
@@ -1081,27 +1019,16 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
         }
     }
 
-    let winws_candidates = [
+    let winws_exe = [
         base_dir.join("bin").join("winws.exe"),
         base_dir.join("winws.exe"),
-    ];
-
-    let mut winws_exe = None;
-    for c in &winws_candidates {
-        if c.exists() {
-            winws_exe = Some(c.clone());
-            break;
-        }
-    }
-
-    let winws_exe = match winws_exe {
-        Some(exe) => exe,
-        None => {
-            println!("[!] winws.exe не найден в папке bin. Установка невозможна.");
-            return false;
-        }
+    ]
+    .into_iter()
+    .find(|candidate| candidate.exists());
+    let Some(winws_exe) = winws_exe else {
+        println!("[!] winws.exe не найден в папке bin. Установка невозможна.");
+        return false;
     };
-
     let bin_dir = winws_exe.parent().unwrap_or(base_dir);
     let lists_dir = base_dir.join("lists");
     if !lists_dir.exists() {
@@ -1109,10 +1036,13 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
         return false;
     }
 
-    println!("\n[*] Применение стратегии: {}", selected_name);
+    println!("\n[*] Выбор стратегии: {}", selected_name);
     let mut settings = crate::zapret_ctl::ZapretSettings::load(base_dir);
     settings.selected_strategy = selected_name.clone();
-    let _ = settings.save(base_dir);
+    if let Err(error) = settings.save(base_dir) {
+        eprintln!("[!] {error}");
+        return false;
+    }
 
     let parsed_args = match crate::zapret_ctl::build_strategy_args_with_settings(
         base_dir,
@@ -1129,10 +1059,6 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
             return false;
         }
     };
-
-    if parsed_args.contains("--dpi-desync-fooling=ts") {
-        let _ = crate::zapret_ctl::enable_tcp_timestamps();
-    }
     if settings.warn_on_tls_risky_strategy {
         if let Some(problems) = crate::zapret_ctl::startup_risk_of_args(&parsed_args) {
             eprintln!("[!] {}", crate::zapret_ctl::startup_risk_hint(&problems));
@@ -1142,46 +1068,19 @@ pub fn cmd_install_strategy(base_dir: &Path, chosen_strategy: Option<&str>) -> b
         }
     }
 
-    let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
-
-    // The driver stays: it is reused by the next winws.exe, and removing it is what made the new
-    // strategy die right after the switch.
-    if !stop_zapret_service_only() {
-        eprintln!("[!] Не удалось остановить службу Zapret.");
+    let mut bridge_settings = runtime::BridgeSettings::load(base_dir);
+    bridge_settings.zapret_enabled = true;
+    if let Err(error) = bridge_settings.save(base_dir) {
+        eprintln!("[!] {error}");
         return false;
     }
-
-    if !win32::configure_zapret_service(&full_bin_path) {
-        eprintln!("[!] Не удалось настроить службу Zapret в диспетчере служб Windows.");
+    if let Err(error) = runtime::take_over_legacy_service(base_dir) {
+        eprintln!("[!] {error}");
         return false;
     }
-    #[cfg(windows)]
-    if !win32::reg_set_sz(
-        win32::HKEY_LOCAL_MACHINE,
-        r"System\CurrentControlSet\Services\zapret",
-        "zapret-discord-youtube",
-        &selected_name,
-    ) {
-        eprintln!("[!] Не удалось сохранить имя выбранной стратегии в реестре.");
-        return false;
-    }
-
-    let _ = Command::new("sc")
-        .args(&[
-            "failure",
-            "zapret",
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/2000/restart/5000//",
-        ])
-        .output();
-
-    if !win32::service_start("zapret") || !wait_for_zapret(true) {
-        eprintln!("[!] Служба Zapret не перешла в состояние RUNNING. Проверьте WinDivert и журнал событий Windows.");
-        return false;
-    }
-    println!("[+] Служба Zapret запущена со стратегией [{selected_name}].");
+    println!(
+        "[+] Стратегия [{selected_name}] сохранена: движок Zapret работает внутри единого процесса шлюза."
+    );
     true
 }
 
@@ -1326,8 +1225,9 @@ pub fn cmd_remove_all(base_dir: &Path) -> bool {
     // The SCM handles its own instance. This only cleans up a standalone winws
     // that belonged to an old Bridge package, rather than every Zapret on the PC.
     let zapret_processes_stopped = service_removed && stop_package_processes(&["winws.exe"]);
-    for (name, _) in INBOUND_RULES {
-        delete_firewall_rule(name);
+    let ports = menu_runtime_config(base_dir).ports();
+    for (name, _) in runtime::firewall_rules(ports) {
+        delete_firewall_rule(&name);
     }
     delete_firewall_rule(LEGACY_QUIC_RULE);
     let ok = startup_removed
@@ -1469,11 +1369,22 @@ pub fn cmd_stop(base_dir: &Path) -> bool {
         let _ = win32::clear_system_proxy();
     }
     let tg_stopped = stop_tg_processes(base_dir);
+    // Closing the bridge process kills its Job Object child; this fallback also cleans up
+    // a stale winws.exe from an older build or a crashed bridge in this installation folder.
+    #[cfg(windows)]
+    let winws_stopped = stop_dir_processes(
+        base_dir,
+        &["winws.exe"],
+        "Не удалось остановить дочерний процесс winws",
+    );
+    #[cfg(not(windows))]
+    let winws_stopped = true;
     let _ = std::fs::remove_file(base_dir.join("tv_proxy.ip"));
-    if tg_stopped {
+    let ok = tg_stopped && winws_stopped;
+    if ok {
         println!("[+] Zapret TV Bridge остановлен.");
     }
-    tg_stopped
+    ok
 }
 
 /// Stop untracked copies/children that can lock files in this update destination.
@@ -1499,17 +1410,9 @@ pub fn cmd_stop_update_processes(base_dir: &Path) -> bool {
     }
 }
 
-/// Restarts the bridge background daemon and refreshes services.
+/// Restarts the single bridge process and every component it owns.
 pub fn cmd_restart(base_dir: &Path) -> bool {
-    println!("[*] Перезапуск сервисов...");
-    if win32::service_state("zapret") == Ok(Some(4))
-        && !(stop_zapret_service_only()
-            && win32::service_start("zapret")
-            && wait_for_zapret(true))
-    {
-        eprintln!("[!] Не удалось перезапустить службу Zapret.");
-        return false;
-    }
+    println!("[*] Перезапуск единого процесса шлюза...");
     cmd_stop(base_dir) && cmd_start(base_dir)
 }
 
@@ -1524,9 +1427,10 @@ pub fn print_version() {
 
 pub fn cmd_status(base_dir: &Path) {
     let (is_running, pid) = is_bridge_running(base_dir);
-    let (zapret_running, zapret_strat) = get_zapret_service_status();
     let startup_enabled = is_startup_enabled();
     let local_ip = pac::get_local_ip();
+    let config = menu_runtime_config(base_dir);
+    let ports = config.ports();
 
     let secret_file = base_dir.join("tg_secret.txt");
     let tg_secret = std::fs::read_to_string(&secret_file)
@@ -1536,50 +1440,52 @@ pub fn cmd_status(base_dir: &Path) {
 
     println!();
     println!("  ==================================================");
-    println!("  ZAPRET TV & MOBILE BRIDGE -- СТАТУС СЕРВИСА");
+    println!("  ZAPRET TV & MOBILE BRIDGE -- СТАТУС ЕДИНОГО ПРОЦЕССА");
     println!("  ==================================================");
-
-    if zapret_running {
-        let strat_str = if !zapret_strat.is_empty() {
-            format!(" [{}]", zapret_strat)
-        } else {
-            "".to_string()
-        };
-        println!("  Служба Zapret:  АКТИВНА{}", strat_str);
-    } else {
-        println!("  Служба Zapret:  ОСТАНОВЛЕНА");
-    }
 
     if is_running {
         let pid_str = if let Some(p) = pid {
             format!(" [PID: {}]", p)
         } else {
-            "".to_string()
+            String::new()
         };
-        println!("  Мост [Bridge]:  АКТИВЕН{}", pid_str);
-        println!("  Адрес:          http://{}:8080/", local_ip);
-        println!("  PAC URL:        http://{}:8080/proxy.pac", local_ip);
-        println!("  Smart TV:       IP {}  Порт 8080", local_ip);
+        println!("  Шлюз [Bridge]:  АКТИВЕН{}", pid_str);
+        println!("  Адрес:          http://{}:{}/", local_ip, ports.http);
+        println!("  PAC URL:        http://{}:{}/proxy.pac", local_ip, ports.http);
+        println!(
+            "  Smart TV:       IP {}  Port {}",
+            local_ip, ports.http
+        );
         if !tg_secret.is_empty() {
             let link_secret = format_telegram_secret(&tg_secret);
-            let (tg_running, tg_pid) = is_tg_proxy_running(base_dir);
-            let tg_tag = if tg_running {
-                if let Some(p) = tg_pid {
-                    format!(" [АКТИВЕН - PID: {}]", p)
-                } else {
-                    " [АКТИВЕН]".to_string()
-                }
-            } else {
-                " [ОСТАНОВЛЕН]".to_string()
-            };
             println!(
-                "  Telegram (tgwsproxy): tg://proxy?server={}&port=1443&secret={}{}",
-                local_ip, link_secret, tg_tag
+                "  Telegram:       tg://proxy?server={}&port={}&secret={}",
+                local_ip, ports.telegram, link_secret
             );
         }
+        if let Some(json) = local_components_json(base_dir) {
+            if let Some(components) = json["components"].as_array() {
+                for component in components {
+                    let label = component["label"].as_str().unwrap_or("?");
+                    let enabled = component["enabled"].as_bool().unwrap_or(false);
+                    let active = component["active"].as_bool().unwrap_or(false);
+                    let detail = component["detail"].as_str().unwrap_or("");
+                    let state = match (enabled, active) {
+                        (true, true) => "АКТИВЕН",
+                        (true, false) => "ВКЛЮЧЁН, НЕ ЗАПУЩЕН",
+                        (false, _) => "ВЫКЛЮЧЕН",
+                    };
+                    println!("  {label:<15} {state}: {detail}");
+                }
+            }
+        }
     } else {
-        println!("  Мост [Bridge]:  ОСТАНОВЛЕН [Фоновый процесс не запущен]");
+        println!("  Шлюз [Bridge]:  ОСТАНОВЛЕН [Фоновый процесс не запущен]");
         println!("  Локальный IP:   {}", local_ip);
+        println!(
+            "  Порты из конфигурации: HTTP {}, SOCKS5 {}, Telegram {}",
+            ports.http, ports.socks5, ports.telegram
+        );
     }
 
     println!(
@@ -1692,13 +1598,6 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
         return false;
     };
 
-    let _ = Command::new("sc")
-        .args(["config", "zapret", "start=", "auto"])
-        .output();
-    let _ = Command::new("sc")
-        .args(["config", "zapret", "depend=", "BFE/Tcpip"])
-        .output();
-
     // Launch `ZapretTVBridge.exe --start` directly via Task Scheduler (`CreateProcess`, `ONLOGON`).
     // Unlike `wscript.exe` + `WScript.Shell.Run`, Task Scheduler does not go through
     // `ShellExecuteEx` / Attachment Manager, so Windows never displays an "Open File - Security
@@ -1756,8 +1655,6 @@ pub fn cmd_startup(enable: bool, base_dir: &Path) -> bool {
     if !registered {
         return false;
     }
-    // Wait for the service to settle, so a strategy that dies on start is not reported as fine.
-    let _ = win32::service_start_and_wait("zapret");
     println!("[+] Тихий автозапуск включён при входе в Windows (без окон подтверждения).");
     cmd_start(base_dir)
 }
@@ -1776,11 +1673,6 @@ fn command_succeeded(cmd: &mut Command, action: &str) -> bool {
     }
 }
 
-const INBOUND_RULES: [(&str, &str); 3] = [
-    ("Zapret TV Bridge (8080)", "8080"),
-    ("Zapret TV Bridge SOCKS5 (1080)", "1080"),
-    ("Zapret TV Bridge Telegram (1443)", "1443"),
-];
 const LEGACY_QUIC_RULE: &str = "Zapret TV Bridge - Block QUIC (UDP 443)";
 
 fn delete_firewall_rule(name: &str) {
@@ -1795,8 +1687,8 @@ fn delete_firewall_rule(name: &str) {
         .output();
 }
 
-/// Opens the default bridge ports on private LANs.
-pub fn cmd_firewall() -> bool {
+/// Opens the configured bridge ports on local networks.
+pub fn cmd_firewall_for(base_dir: &Path) -> bool {
     if !cfg!(windows) || !is_admin() {
         eprintln!("[!] Для настройки брандмауэра нужна Windows и права администратора.");
         return false;
@@ -1805,13 +1697,12 @@ pub fn cmd_firewall() -> bool {
         eprintln!("[!] Не удалось определить путь к шлюзу.");
         return false;
     };
-    // Telegram may bind in a separate bundled executable, so its port cannot
-    // be restricted to the bridge image alone.
+    let ports = menu_runtime_config(base_dir).ports();
     let program = format!("program={}", exe.display());
     delete_firewall_rule(LEGACY_QUIC_RULE);
     let mut ok = true;
-    for (name, port) in INBOUND_RULES {
-        delete_firewall_rule(name);
+    for (name, port) in runtime::firewall_rules(ports) {
+        delete_firewall_rule(&name);
         let mut cmd = Command::new("netsh");
         cmd.args([
             "advfirewall",
@@ -1827,16 +1718,23 @@ pub fn cmd_firewall() -> bool {
             // private, and a phone on the same router is then silently blocked from the gateway.
             "profile=private,public",
             "remoteip=localsubnet",
+            &program,
         ]);
-        if port != "1443" {
-            cmd.arg(&program);
-        }
         ok &= command_succeeded(&mut cmd, &format!("Правило брандмауэра для TCP {port}"));
     }
     if ok {
-        println!("[+] Добавлены правила TCP 8080, 1080 и 1443 для локальной сети (частный и общедоступный профиль).");
+        println!(
+            "[+] Добавлены правила TCP {}/{}/{} для локальной сети (частный и общедоступный профиль).",
+            ports.http, ports.socks5, ports.telegram
+        );
     }
     ok
+}
+
+/// Compatibility wrapper using the current directory as the installation folder.
+pub fn cmd_firewall() -> bool {
+    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    cmd_firewall_for(&base_dir)
 }
 
 pub fn cmd_fix_proxy() {
@@ -1846,10 +1744,7 @@ pub fn cmd_fix_proxy() {
 
 /// Toggles the opt-in PC PAC proxy from the command line.
 pub fn cmd_set_pc_proxy(base_dir: &Path, enabled: bool) -> bool {
-    let port = std::env::var("BRIDGE_PROXY_ADDR")
-        .ok()
-        .and_then(|addr| addr.rsplit(':').next()?.parse::<u16>().ok())
-        .unwrap_or(8080);
+    let port = menu_runtime_config(base_dir).ports().http;
     match crate::system_proxy::set_enabled(base_dir, port, enabled) {
         Ok(msg) => {
             println!("[+] {msg}");
@@ -1883,15 +1778,23 @@ pub fn cmd_open_browser(url: &str) {
 
 /// Performs network latency diagnostics tests.
 pub fn cmd_test() {
+    let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    cmd_test_at(&base_dir);
+}
+
+pub fn cmd_test_at(base_dir: &Path) {
     println!();
     println!("  ==================================================");
     println!("  ДИАГНОСТИКА СЕТИ И DNS-OVER-HTTPS (DoH)");
     println!("  ==================================================");
 
+    let http_port = menu_runtime_config(base_dir).ports().http;
+    let local_name = format!("Local Gateway / Proxy (127.0.0.1:{http_port})");
+    let local_addr = format!("127.0.0.1:{http_port}");
     let targets = [
-        ("Cloudflare DNS (1.1.1.1:53)", "1.1.1.1:53"),
-        ("Google DNS (8.8.8.8:53)", "8.8.8.8:53"),
-        ("Local Gateway / Proxy (127.0.0.1:8080)", "127.0.0.1:8080"),
+        ("Cloudflare DNS (1.1.1.1:53)".to_string(), "1.1.1.1:53".to_string()),
+        ("Google DNS (8.8.8.8:53)".to_string(), "8.8.8.8:53".to_string()),
+        (local_name, local_addr),
     ];
 
     for (name, addr_str) in &targets {
@@ -2295,7 +2198,7 @@ pub fn sync_hostlists(base_dir: &Path) -> std::io::Result<usize> {
     Ok(cleaned.len())
 }
 
-/// Synchronizes the rule database and restarts the Zapret service. Does not call Python.
+/// Synchronizes the rule database and asks the running bridge to reload Zapret.
 pub fn cmd_sync_rules(base_dir: &Path) -> bool {
     if !is_admin() {
         eprintln!("[!] Для синхронизации правил требуются права администратора.");
@@ -2310,16 +2213,41 @@ pub fn cmd_sync_rules(base_dir: &Path) -> bool {
     match sync_hostlists(base_dir) {
         Ok(count) => {
             println!("  [+] База правил обновлена: {count} доменов");
-            println!("  [*] Перезапуск службы Zapret для применения новых правил...");
-            if stop_zapret_service_only()
-                && win32::service_start("zapret")
-                && wait_for_zapret(true)
-            {
-                println!("  [+] Служба Zapret перезапущена.");
-                true
-            } else {
-                println!("  [!] Служба Zapret не запустилась. Списки уже записаны.");
-                false
+            let (bridge_running, _) = is_bridge_running(base_dir);
+            if !bridge_running {
+                println!("  [i] Шлюз не запущен: новые списки применятся при следующем старте.");
+                return true;
+            }
+            println!("  [*] Перезапуск движка Zapret в едином процессе шлюза...");
+            let config = match RuntimeConfig::resolve(base_dir) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("  [!] {error}");
+                    return false;
+                }
+            };
+            match runtime::local_api_request(
+                &config,
+                "POST",
+                "/api/zapret/tools",
+                Some(r#"{"action":"restart_zapret"}"#),
+            ) {
+                Ok((200, _)) => {
+                    println!("  [+] Движок Zapret перезапущен.");
+                    true
+                }
+                Ok((_, body)) => {
+                    let message = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| value["message"].as_str().map(str::to_string))
+                        .unwrap_or_else(|| body.trim().to_string());
+                    println!("  [!] Списки записаны, но Zapret не перезапущен: {message}");
+                    false
+                }
+                Err(error) => {
+                    eprintln!("  [!] Списки записаны, но шлюз не ответил: {error}");
+                    false
+                }
             }
         }
         Err(e) => {

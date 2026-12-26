@@ -651,6 +651,7 @@ fn preserve_user_state_in_stage(base_dir: &Path, stage_root: &Path) {
         crate::system_proxy::FLAG_FILE,
         crate::zapret_ctl::RUNTIME_IPSET_FILENAME,
         crate::zapret_ctl::RUNTIME_GOOGLE_NARROW_FILENAME,
+        crate::runtime::BRIDGE_SETTINGS_FILENAME,
     ] {
         let cur = base_dir.join(fname);
         if cur.is_file() {
@@ -681,13 +682,13 @@ fn preserve_user_state_in_stage(base_dir: &Path, stage_root: &Path) {
 
 /// Builds the detached Windows `.cmd` updater script that cleanly stops services,
 /// removes old Task Scheduler tasks, replaces program files, re-registers tasks, and restarts.
+#[allow(clippy::too_many_arguments)]
 pub fn build_update_batch_script(
     stage_root: &Path,
     target_dir: &Path,
     zip_path: &Path,
     stage_base: &Path,
     had_startup: bool,
-    strategy: Option<&str>,
     was_running: bool,
     version_label: &str,
     delete_zip: bool,
@@ -715,16 +716,6 @@ pub fn build_update_batch_script(
         "echo [*] Регистрация новой задачи в Планировщике заданий Windows...\r\n\
          \"%NEW_EXE%\" --startup-enable || goto :update_failed\r\n"
     );
-
-    let strategy_line = if let Some(strat) = strategy.filter(|s| !s.trim().is_empty()) {
-        format!(
-            "echo [*] Обновление пути службы Zapret...\r\n\
-             \"%NEW_EXE%\" --install-strategy \"{}\" || goto :update_failed\r\n",
-            strat.replace('"', "").replace('%', "%%")
-        )
-    } else {
-        String::new()
-    };
 
     let start_line = if was_running {
         "echo [*] Запуск обновлённого шлюза...\r\n\
@@ -762,7 +753,6 @@ pub fn build_update_batch_script(
          if errorlevel 8 goto :update_failed\r\n\
          set \"NEW_EXE={target_s}\\bin\\ZapretTVBridge.exe\"\r\n\
          if not exist \"%NEW_EXE%\" set \"NEW_EXE={target_s}\\ZapretTVBridge.exe\"\r\n\
-         {strategy_line}\
          {startup_line}\
          {start_line}\
          timeout /t 3 >nul\r\n\
@@ -903,17 +893,8 @@ pub fn install_from_zip(base_dir: &Path, zip_path: &Path) -> Result<(), String> 
     let stage_root = extract_zip_to_dir(zip_path, &stage_base)?;
     preserve_user_state_in_stage(base_dir, &stage_root);
 
-    let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
+    let (legacy_service_running, _) = crate::menu::get_zapret_service_status();
     let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
-    let strategy_to_apply = if !active_strategy.is_empty()
-        && active_strategy
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b))
-    {
-        Some(active_strategy)
-    } else {
-        None
-    };
 
     let cmd_content = build_update_batch_script(
         &stage_root,
@@ -921,8 +902,7 @@ pub fn install_from_zip(base_dir: &Path, zip_path: &Path) -> Result<(), String> 
         zip_path,
         &stage_base,
         crate::menu::is_startup_enabled(),
-        strategy_to_apply.as_deref(),
-        bridge_running || zapret_running,
+        bridge_running || legacy_service_running,
         "из ZIP",
         false,
     );
@@ -996,21 +976,8 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
     preserve_user_state_in_stage(base_dir, &stage_root);
 
     let had_startup = crate::menu::is_startup_enabled();
-    let (zapret_running, active_strategy) = crate::menu::get_zapret_service_status();
+    let (legacy_service_running, _) = crate::menu::get_zapret_service_status();
     let (bridge_running, _) = crate::menu::is_bridge_running(base_dir);
-    let strategy_to_apply = if !active_strategy.is_empty() {
-        if !active_strategy
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" ()_.-".contains(&b))
-        {
-            return Err("Недопустимое имя стратегии для автообновления".into());
-        }
-        Some(active_strategy)
-    } else if zapret_running {
-        Some("general (ALT12)".to_string())
-    } else {
-        None
-    };
 
     let cmd_content = build_update_batch_script(
         &stage_root,
@@ -1018,8 +985,7 @@ pub fn perform_self_update(base_dir: &Path, release: &ReleaseInfo) -> Result<(),
         &zip_path,
         &stage_base,
         had_startup,
-        strategy_to_apply.as_deref(),
-        bridge_running || zapret_running,
+        bridge_running || legacy_service_running,
         &format!("v{}", release.version),
         true,
     );
@@ -1144,7 +1110,6 @@ mod tests {
             Path::new(r"C:\Temp\update.zip"),
             Path::new(r"C:\Temp\stage_base"),
             true,
-            Some("general (ALT12)"),
             true,
             "v1.20",
             true,
@@ -1161,7 +1126,7 @@ mod tests {
         // Scoped kills only: a global `taskkill /im` would hit other installations.
         assert!(script.contains("/fi \"IMAGENAME eq"));
         assert!(!script.contains("/f /t /im ZapretTVBridge.exe"));
-        assert!(script.contains("--install-strategy \"general (ALT12)\" || goto :update_failed"));
+        assert!(!script.contains("--install-strategy"));
         assert!(script.contains("--startup-enable || goto :update_failed"));
         assert!(script.contains("--start || goto :update_failed"));
         assert!(script.contains("--stop-update-processes || goto :update_failed"));
@@ -1174,7 +1139,6 @@ mod tests {
             Path::new("C:\\tmp\\release.zip"),
             Path::new("C:\\tmp"),
             false,
-            None,
             false,
             "v1.39.2",
             true,
@@ -1188,7 +1152,6 @@ mod tests {
             Path::new(r"C:\Users\me\Downloads\zapret-lan-bridge-v1.39.3.zip"),
             Path::new(r"C:\tmp"),
             true,
-            None,
             false,
             "из ZIP",
             false,

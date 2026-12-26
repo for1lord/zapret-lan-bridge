@@ -577,16 +577,10 @@ pub fn arm_service_reload() {
 }
 
 fn restart_zapret_service() {
-    let running = crate::menu::query_zapret_service_fast()
-        .map(|(r, _)| r)
-        .unwrap_or(false);
-    if !running {
+    if !crate::runtime::restart_active_dpi_if_running() {
         return;
     }
-    println!("[SmartRouter] Reloading Zapret DPI service with updated hostlists...");
-    if crate::menu::stop_zapret_service_only() {
-        let _ = crate::win32::service_start("zapret");
-    }
+    println!("[SmartRouter] Reloaded the managed Zapret DPI engine with updated hostlists.");
 }
 
 /// Domains the bridge itself always sends through the PC.

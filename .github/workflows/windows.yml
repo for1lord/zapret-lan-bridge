@@ -51,21 +51,27 @@ jobs:
           $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$httpPort"
           $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($socks.LocalEndpoint.Port)"
           $env:BRIDGE_TG_ADDR = "127.0.0.1:$($tg.LocalEndpoint.Port)"
-          $env:BRIDGE_TG_ENGINE = 'builtin'
           $tg.Stop()
           $http.Stop()
           $legacyPid = $null
           try {
+            # A busy SOCKS5 port must not take down the panel: the single process stays up,
+            # reports SOCKS5 as unavailable and lets the user enable it later from the panel.
             & $exe --start
-            if ($LASTEXITCODE -eq 0) { throw 'Start succeeded with SOCKS5 port occupied' }
-            if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Failed startup left a PID file' }
-            $probe = [System.Net.Sockets.TcpClient]::new()
-            try { $probe.Connect('127.0.0.1', $socks.LocalEndpoint.Port) } finally { $probe.Dispose() }
-            $socks.Stop()
-            & $exe --start
-            if ($LASTEXITCODE -ne 0) { throw 'Start did not report readiness' }
+            if ($LASTEXITCODE -ne 0) { throw 'Start failed while SOCKS5 port was occupied; panel must remain available' }
             $response = Invoke-WebRequest "http://127.0.0.1:$httpPort/health" -TimeoutSec 5
             if ($response.StatusCode -ne 200) { throw 'Health endpoint did not respond' }
+            $status = Invoke-RestMethod "http://127.0.0.1:$httpPort/api/status" -TimeoutSec 5
+            if ($status.contours.socks5_active) { throw 'SOCKS5 reported active while its port was occupied' }
+            $socks.Stop()
+            $enabled = Invoke-RestMethod "http://127.0.0.1:$httpPort/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"socks5","enabled":true}' -TimeoutSec 10
+            if (!$enabled.ok) { throw 'Could not enable SOCKS5 from the panel API' }
+            $status = Invoke-RestMethod "http://127.0.0.1:$httpPort/api/status" -TimeoutSec 5
+            if (!$status.contours.socks5_active) { throw 'SOCKS5 did not open after enabling from the panel' }
+            $probe = [System.Net.Sockets.TcpClient]::new()
+            try { $probe.Connect('127.0.0.1', $socks.LocalEndpoint.Port) } finally { $probe.Dispose() }
+            $disabled = Invoke-RestMethod "http://127.0.0.1:$httpPort/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"socks5","enabled":false}' -TimeoutSec 10
+            if (!$disabled.ok) { throw 'Could not disable SOCKS5 from the panel API' }
             & $exe --stop
             if ($LASTEXITCODE -ne 0) { throw 'Stop failed' }
             if (Test-Path (Join-Path $dir 'tv_proxy.pid')) { throw 'Stop left a PID file' }
@@ -114,7 +120,7 @@ jobs:
           ../scripts/package-windows.ps1 -BaseZip $base `
             -BridgeExe 'target/x86_64-pc-windows-msvc/release/ZapretTVBridge.exe' `
             -OutputZip "../dist/zapret-lan-bridge-v$tagVersion.zip"
-      - name: Verify packaged dashboard and default Telegram engine
+      - name: Verify packaged dashboard and unified runtime
         if: github.event_name == 'push'
         shell: pwsh
         run: |
@@ -132,8 +138,6 @@ jobs:
           $env:BRIDGE_PROXY_ADDR = "127.0.0.1:$($ports[0])"
           $env:BRIDGE_SOCKS5_ADDR = "127.0.0.1:$($ports[1])"
           $env:BRIDGE_TG_ADDR = "127.0.0.1:$($ports[2])"
-          Remove-Item Env:BRIDGE_TG_ENGINE -ErrorAction SilentlyContinue
-          Remove-Item Env:BRIDGE_TG_MEDIA_H2 -ErrorAction SilentlyContinue
           $baseUrl = "http://127.0.0.1:$($ports[0])"
           $stage = 'Bridge startup'
           try {
@@ -147,14 +151,31 @@ jobs:
               Start-Sleep -Milliseconds 500
             }
             if (!$status.contours.tg_active) { throw 'Packaged Telegram engine did not bind its port' }
-            $stage = 'Bundled Telegram process'
-            $tgPid = [int](Get-Content -LiteralPath (Join-Path $dir 'tg_proxy.pid') -Raw)
-            if ((Get-Process -Id $tgPid).ProcessName -ne 'tgwsproxy') { throw 'Expected the bundled Telegram engine in auto mode' }
-            $stage = 'Telegram media H2 default'
-            $helper = Get-CimInstance Win32_Process -Filter "ProcessId = $tgPid"
-            if (!$helper -or $helper.CommandLine -notmatch '(?:^|\s)--no-h2(?:\s|$)') {
-              throw 'The bundled helper was not started with --no-h2'
-            }
+            $stage = 'Single process owns Telegram listener'
+            $bridgePid = [int](Get-Content -LiteralPath (Join-Path $dir 'tv_proxy.pid') -Raw)
+            if ((Get-Process -Id $bridgePid).ProcessName -ne 'ZapretTVBridge') { throw 'Expected ZapretTVBridge.exe to own the unified runtime' }
+            if (Test-Path -LiteralPath (Join-Path $dir 'tg_proxy.pid')) { throw 'Unified runtime must not spawn an external Telegram helper' }
+            $tgListener = Get-NetTCPConnection -State Listen -LocalPort $ports[2] -ErrorAction Stop
+            if ($tgListener.OwningProcess -ne $bridgePid) { throw 'Telegram port is not owned by the bridge process' }
+            if (Get-ChildItem -LiteralPath $dir -Recurse -File -Filter 'tgwsproxy.exe') { throw 'External helper tgwsproxy.exe was shipped' }
+            $stage = 'Component switches in browser API'
+            $initial = Invoke-RestMethod "$baseUrl/api/components" -TimeoutSec 5
+            if (!$initial.ok -or @($initial.components).Count -ne 4) { throw 'Expected four component switches' }
+            $socksOff = Invoke-RestMethod "$baseUrl/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"socks5","enabled":false}' -TimeoutSec 10
+            if (!$socksOff.ok) { throw 'SOCKS5 toggle off failed' }
+            $socksStatus = Invoke-RestMethod "$baseUrl/api/status" -TimeoutSec 5
+            if ($socksStatus.contours.socks5_active) { throw 'SOCKS5 still active after toggle off' }
+            $socksOn = Invoke-RestMethod "$baseUrl/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"socks5","enabled":true}' -TimeoutSec 10
+            if (!$socksOn.ok) { throw 'SOCKS5 toggle on failed' }
+            $httpOff = Invoke-RestMethod "$baseUrl/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"http","enabled":false}' -TimeoutSec 10
+            if (!$httpOff.ok) { throw 'HTTP proxy toggle off failed' }
+            $directResp = Invoke-WebRequest "$baseUrl/proxy.pac" -TimeoutSec 5
+            $directPac = if ($directResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($directResp.Content) } else { [string]$directResp.Content }
+            if ($directPac -notmatch 'return "DIRECT"') { throw 'PAC must switch to DIRECT while HTTP proxy is off' }
+            $healthWhileOff = Invoke-WebRequest "$baseUrl/health" -TimeoutSec 5
+            if ($healthWhileOff.StatusCode -ne 200) { throw 'Panel must stay available while HTTP proxy is off' }
+            $httpOn = Invoke-RestMethod "$baseUrl/api/components" -Method Post -ContentType 'application/json' -Body '{"id":"http","enabled":true}' -TimeoutSec 10
+            if (!$httpOn.ok) { throw 'HTTP proxy toggle on failed' }
             $stage = 'Bundled binary reports the packaged version'
             $expected = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
             $reported = (& $exe --version | Out-String).Trim()
@@ -173,8 +194,7 @@ jobs:
             $stage = 'Update process cleanup without PID files'
             $bridgePidFile = Join-Path $dir 'tv_proxy.pid'
             $bridgePid = [int](Get-Content -LiteralPath $bridgePidFile -Raw)
-            $tgPidFile = Join-Path $dir 'tg_proxy.pid'
-            Remove-Item -LiteralPath $bridgePidFile, $tgPidFile
+            Remove-Item -LiteralPath $bridgePidFile
             $otherDir = Join-Path $dir 'unrelated folder'
             New-Item -ItemType Directory -Path $otherDir | Out-Null
             $otherExe = Join-Path $otherDir 'tgwsproxy.exe'
@@ -183,29 +203,24 @@ jobs:
             try {
               & $exe --stop-update-processes
               if ($LASTEXITCODE -ne 0) { throw 'Update process cleanup failed' }
-              if (Get-Process -Id $bridgePid, $tgPid -ErrorAction SilentlyContinue) { throw 'A Bridge process was left running' }
+              if (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue) { throw 'A Bridge process was left running' }
               if (!(Get-Process -Id $otherProcess.Id -ErrorAction SilentlyContinue)) { throw 'Update stopped an unrelated process' }
             } finally {
               if (!$otherProcess.HasExited) { $otherProcess.Kill(); $otherProcess.WaitForExit() }
               if (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue) { Set-Content -LiteralPath $bridgePidFile -Value $bridgePid }
-              if (Get-Process -Id $tgPid -ErrorAction SilentlyContinue) { Set-Content -LiteralPath $tgPidFile -Value $tgPid }
             }
           } catch {
             Write-Host "::error::Packaged smoke test failed at ${stage}: $($_.Exception.Message)"
             throw
           } finally {
             & $exe --stop
-            foreach ($name in @('tv_proxy.log', 'tg_proxy.log')) {
+            foreach ($name in @('tv_proxy.log', 'winws.log')) {
               $log = Join-Path $dir $name
               if (Test-Path -LiteralPath $log) {
-                # Don't emit Telegram secrets or connection links from the helper's startup log.
+                # Don't emit Telegram secrets or connection links from logs.
                 Get-Content -LiteralPath $log | Where-Object { $_ -notmatch '(?i)secret|tg://|t\.me/proxy|[0-9a-f]{32}' }
               }
             }
-            # Some bundled helpers use a launcher and a worker with the same image.
-            # This test owns both paths in the temporary extraction only.
-            $helperPaths = @((Join-Path $dir 'bin/tgwsproxy.exe'), (Join-Path $dir 'tgwsproxy.exe'))
-            Get-Process -Name tgwsproxy -ErrorAction SilentlyContinue | Where-Object { $_.Path -in $helperPaths } | Stop-Process -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction Continue
           }
       - uses: actions/upload-artifact@v4

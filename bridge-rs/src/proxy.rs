@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -20,6 +21,26 @@ pub(crate) const MAX_PROXY_CONNECTIONS: usize = 512;
 pub const UPSTREAM_BUF_SIZE: usize = 32768; // 32 KB client -> remote
 pub const DOWNSTREAM_BUF_SIZE: usize = 262144; // 256 KB remote -> client (optimized for high-bitrate streaming)
 pub const SOCKET_BUF_SIZE: usize = 512 * 1024; // 512 KB OS socket buffer
+
+/// Live on/off switches shared with the panel runtime.
+#[derive(Clone)]
+pub struct ProxySwitches {
+    pub http: Arc<AtomicBool>,
+    pub socks5: Arc<AtomicBool>,
+}
+
+impl ProxySwitches {
+    pub fn new(http_enabled: bool, socks5_enabled: bool) -> Self {
+        Self {
+            http: Arc::new(AtomicBool::new(http_enabled)),
+            socks5: Arc::new(AtomicBool::new(socks5_enabled)),
+        }
+    }
+
+    pub fn all_enabled() -> Self {
+        Self::new(true, true)
+    }
+}
 
 /// Runs the unified protocol-autodetecting proxy listener with default web router.
 pub async fn run_proxy_listener(
@@ -50,6 +71,25 @@ pub async fn run_proxy_accept_loop(
     metrics: Arc<ProxyMetrics>,
     web_router: axum::Router,
 ) -> io::Result<()> {
+    run_proxy_accept_loop_with_switches(
+        listener,
+        router,
+        metrics,
+        web_router,
+        ProxySwitches::all_enabled(),
+    )
+    .await
+}
+
+/// Runs the universal listener with live HTTP/SOCKS5 proxy switches, while the
+/// panel and PAC endpoints stay reachable even when proxying is turned off.
+pub async fn run_proxy_accept_loop_with_switches(
+    listener: TcpListener,
+    router: Arc<SmartRouter>,
+    metrics: Arc<ProxyMetrics>,
+    web_router: axum::Router,
+    switches: ProxySwitches,
+) -> io::Result<()> {
     if let Ok(addr) = listener.local_addr() {
         println!("[Proxy] Universal listener active on {}", addr);
     }
@@ -72,11 +112,14 @@ pub async fn run_proxy_accept_loop(
         let router = Arc::clone(&router);
         let metrics = Arc::clone(&metrics);
         let web_router = web_router.clone();
+        let switches = switches.clone();
 
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_inbound_stream_with_web(stream, peer_addr, router, metrics, web_router)
-                .await;
+            let _ = handle_inbound_stream_with_switches(
+                stream, peer_addr, router, metrics, web_router, switches,
+            )
+            .await;
         });
     }
 }
@@ -88,7 +131,7 @@ pub async fn handle_inbound_stream(
     router: Arc<SmartRouter>,
     metrics: Arc<ProxyMetrics>,
 ) -> io::Result<()> {
-    let web_config = crate::web::WebConfig::default_with_port(8080);
+    let web_config = crate::web::WebConfig::default();
     let web_router = crate::web::create_web_router(Arc::clone(&metrics), web_config);
     handle_inbound_stream_with_web(stream, peer_addr, router, metrics, web_router).await
 }
@@ -100,6 +143,26 @@ pub async fn handle_inbound_stream_with_web(
     router: Arc<SmartRouter>,
     metrics: Arc<ProxyMetrics>,
     web_router: axum::Router,
+) -> io::Result<()> {
+    handle_inbound_stream_with_switches(
+        stream,
+        peer_addr,
+        router,
+        metrics,
+        web_router,
+        ProxySwitches::all_enabled(),
+    )
+    .await
+}
+
+/// Autodetect dispatcher with live component switches.
+pub async fn handle_inbound_stream_with_switches(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    router: Arc<SmartRouter>,
+    metrics: Arc<ProxyMetrics>,
+    web_router: axum::Router,
+    switches: ProxySwitches,
 ) -> io::Result<()> {
     tune_socket(&stream);
     if !access::peer_allowed(peer_addr) {
@@ -143,11 +206,17 @@ pub async fn handle_inbound_stream_with_web(
         );
     }
     if first_byte == socks5::SOCKS_VERSION {
+        if !switches.socks5.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         // Dispatch to SOCKS5 engine (tracks its own connection guard)
         socks5::handle_socks5_stream(stream, router, metrics).await
     } else if first_byte.is_ascii_alphabetic() {
         // Dispatch to HTTP engine (tracks its own connection guard)
-        handle_http_stream_with_web(stream, peer_addr, router, metrics, web_router).await
+        handle_http_stream_with_web_and_switches(
+            stream, peer_addr, router, metrics, web_router, switches,
+        )
+        .await
     } else {
         if crate::logger::verbose_logging_enabled() {
             eprintln!("[Proxy] Inbound connection from {peer_addr}: unsupported protocol leading byte 0x{first_byte:02X}");
@@ -167,21 +236,40 @@ pub async fn handle_http_stream(
     router: Arc<SmartRouter>,
     metrics: Arc<ProxyMetrics>,
 ) -> io::Result<()> {
-    let web_config = crate::web::WebConfig::default_with_port(8080);
+    let web_config = crate::web::WebConfig::default();
     let web_router = crate::web::create_web_router(Arc::clone(&metrics), web_config);
     handle_http_stream_with_web(stream, peer_addr, router, metrics, web_router).await
 }
 
 /// Handles incoming HTTP stream with given web router.
 pub async fn handle_http_stream_with_web(
+    client: TcpStream,
+    peer_addr: SocketAddr,
+    router: Arc<SmartRouter>,
+    metrics: Arc<ProxyMetrics>,
+    web_router: axum::Router,
+) -> io::Result<()> {
+    handle_http_stream_with_web_and_switches(
+        client,
+        peer_addr,
+        router,
+        metrics,
+        web_router,
+        ProxySwitches::all_enabled(),
+    )
+    .await
+}
+
+async fn handle_http_stream_with_web_and_switches(
     mut client: TcpStream,
     _peer_addr: SocketAddr,
     router: Arc<SmartRouter>,
     metrics: Arc<ProxyMetrics>,
     web_router: axum::Router,
+    switches: ProxySwitches,
 ) -> io::Result<()> {
     let _guard = metrics.connection_guard();
-    let local_port = client.local_addr().map(|a| a.port()).unwrap_or(8080);
+    let local_port = client.local_addr().map(|a| a.port()).unwrap_or(0);
     let mut header_buf = Vec::with_capacity(2048);
     let mut temp = [0u8; 2048];
 
@@ -287,6 +375,11 @@ pub async fn handle_http_stream_with_web(
                         web_router,
                     )
                     .await;
+                }
+                if !switches.http.load(Ordering::Relaxed) {
+                    send_http_error(&mut client, "503 Service Unavailable").await?;
+                    let _ = client.flush().await;
+                    return Ok(());
                 }
                 break (offset, is_connect, target);
             }

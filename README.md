@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/github/license/for1lord/zapret-lan-bridge)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/for1lord/zapret-lan-bridge)](https://github.com/for1lord/zapret-lan-bridge/releases/latest)
 
-Локальный шлюз и HTTP/PAC-прокси для Smart TV, телефонов и Telegram. Работает на компьютере с Windows, ставится службой. Python и Rust не нужны.
+Локальный шлюз и HTTP/PAC-прокси для Smart TV, телефонов и Telegram. Работает на компьютере с Windows как один процесс `ZapretTVBridge.exe`: панель, HTTP-прокси, SOCKS5, Telegram-шлюз и управляемый дочерний `winws.exe`. Python и Rust не нужны, внешние прокси-утилиты не требуются.
 
 ## Быстрый старт
 
@@ -12,6 +12,7 @@
 2. Запустите `service.bat` от имени администратора.
 3. Выберите `1` и номер стратегии: например, `12` — `general (ALT12)`.
 4. Пункт `3` покажет адрес панели и ссылки для устройств.
+5. В панели на ПК переключатели в блоке **Состояние служб** слева включают и выключают Zapret, HTTP-прокси, SOCKS5 и Telegram без перезапуска. Состояние хранится в `bridge_settings.json`.
 
 > [!IMPORTANT]
 > Нужны Windows x64 и права администратора. Скачивайте ZIP из Releases, а не `Source code`: в архиве `ZapretTVBridge.exe`, `winws.exe`, WinDivert, списки и пресеты. Обновление — `ZapretTVBridge.exe --install-zip`; не распаковывайте ZIP поверх работающего шлюза.

@@ -25,6 +25,12 @@ pub fn generate_pac_script(proxy_host: &str, proxy_port: u16) -> String {
     render_pac(&host, proxy_port, "", "")
 }
 
+/// PAC served while the HTTP proxy component is switched off: clients go direct
+/// and the panel/PAC listener stays reachable on the same port.
+pub fn generate_direct_pac() -> &'static str {
+    "function FindProxyForURL(url, host) { return \"DIRECT\"; }\n"
+}
+
 /// Same policy as [`generate_pac_script`], plus the on-disk anticensority lists.
 pub fn generate_served_pac(proxy_host: &str, proxy_port: u16, base_dir: &Path) -> String {
     let host = usable_proxy_host(proxy_host, "127.0.0.1");

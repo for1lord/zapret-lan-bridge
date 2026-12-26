@@ -353,6 +353,136 @@ pub fn kill_by_name(exe_name: &str, exclude_pid: Option<u32>) -> usize {
     }
 }
 
+/// Win32 Job Object that terminates every assigned child when the handle closes.
+/// Keeps a managed helper (`winws.exe`) from outliving the bridge process, even when
+/// the bridge is killed without running destructors.
+#[cfg(windows)]
+pub struct JobGuard {
+    handle: isize,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobIoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct JobExtendedLimitInformation {
+    basic: JobBasicLimitInformation,
+    io: JobIoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+impl JobGuard {
+    pub fn kill_on_close() -> Option<Self> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *mut std::ffi::c_void,
+                lp_name: *const u16,
+            ) -> isize;
+            fn SetInformationJobObject(
+                h_job: isize,
+                info_class: u32,
+                info: *const std::ffi::c_void,
+                info_len: u32,
+            ) -> i32;
+        }
+
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+        let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if handle == 0 {
+            return None;
+        }
+        let mut info = JobExtendedLimitInformation::default();
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JobExtendedLimitInformation>() as u32,
+            )
+        } != 0;
+        if !ok {
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    pub fn assign(&self, process_handle: isize) -> bool {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+        }
+        unsafe { AssignProcessToJobObject(self.handle, process_handle) != 0 }
+    }
+
+    pub fn terminate(&self, exit_code: u32) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn TerminateJobObject(h_job: isize, exit_code: u32) -> i32;
+        }
+        unsafe {
+            TerminateJobObject(self.handle, exit_code);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(not(windows))]
+pub struct JobGuard;
+
+#[cfg(not(windows))]
+impl JobGuard {
+    pub fn kill_on_close() -> Option<Self> {
+        None
+    }
+
+    pub fn assign(&self, _process_handle: isize) -> bool {
+        false
+    }
+
+    pub fn terminate(&self, _exit_code: u32) {}
+}
+
 /// Opens a URL or file in the default shell handler without spawning `cmd.exe`.
 pub fn open_url(url: &str) {
     #[cfg(windows)]
@@ -730,39 +860,6 @@ extern "system" {
         dwDesiredAccess: u32,
     ) -> isize;
     fn OpenServiceW(hSCManager: isize, lpServiceName: *const u16, dwDesiredAccess: u32) -> isize;
-    fn CreateServiceW(
-        scm: isize,
-        name: *const u16,
-        display_name: *const u16,
-        access: u32,
-        service_type: u32,
-        start_type: u32,
-        error_control: u32,
-        command_line: *const u16,
-        load_order_group: *const u16,
-        tag: *mut u32,
-        dependencies: *const u16,
-        account: *const u16,
-        password: *const u16,
-    ) -> isize;
-    fn ChangeServiceConfigW(
-        service: isize,
-        service_type: u32,
-        start_type: u32,
-        error_control: u32,
-        command_line: *const u16,
-        load_order_group: *const u16,
-        tag: *mut u32,
-        dependencies: *const u16,
-        account: *const u16,
-        password: *const u16,
-        display_name: *const u16,
-    ) -> i32;
-    fn StartServiceW(
-        hService: isize,
-        dwNumServiceArgs: u32,
-        lpServiceArgVectors: *const *const u16,
-    ) -> i32;
     fn ControlService(hService: isize, dwControl: u32, lpServiceStatus: *mut ServiceStatus) -> i32;
     fn QueryServiceStatus(hService: isize, status: *mut ServiceStatus) -> i32;
     fn DeleteService(hService: isize) -> i32;
@@ -817,140 +914,6 @@ pub fn service_state(name: &str) -> Result<Option<u32>, i32> {
     {
         let _ = name;
         Ok(None)
-    }
-}
-
-/// How long to wait for a service to reach `SERVICE_RUNNING` by itself.
-const SERVICE_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Starts a service and waits until it is actually running.
-///
-/// `StartServiceW` only reports that the start was *accepted*: the service enters `START_PENDING`
-/// and can go straight to `STOPPED` when the new strategy's `winws.exe` exits immediately (a wrong
-/// arguments file, a missing `WinDivert64.sys`, a preset that does not match the network). Reporting
-/// success on the acceptance alone is what makes the panel say "running" for a process that is not
-/// there - and the reverse, a running strategy shown as stopped, comes from the same gap.
-pub fn service_start_and_wait(name: &str) -> bool {
-    if !service_start(name) {
-        return false;
-    }
-    service_wait_running(name, SERVICE_START_TIMEOUT)
-}
-
-/// Waits until `name` is `SERVICE_RUNNING` (4), `false` on `STOPPED` or after `timeout`.
-pub fn service_wait_running(name: &str, timeout: std::time::Duration) -> bool {
-    const SERVICE_RUNNING: u32 = 4;
-    const SERVICE_STOPPED: u32 = 1;
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match service_state(name) {
-            // No service at all: a standalone winws.exe is checked by the caller.
-            Ok(None) => return false,
-            Ok(Some(SERVICE_RUNNING)) => return true,
-            Ok(Some(SERVICE_STOPPED)) => return false,
-            // START_PENDING / STOP_PENDING / CONTINUE_PENDING / PAUSE_PENDING.
-            Ok(Some(_)) | Err(_) => {}
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-}
-
-/// Creates/updates Zapret via the SCM API, which sees the new image path immediately.
-pub fn configure_zapret_service(command_line: &str) -> bool {
-    #[cfg(windows)]
-    {
-        const CHANGE_CONFIG: u32 = 0x0002;
-        const OWN_PROCESS: u32 = 0x10;
-        const AUTO_START: u32 = 2;
-        const ERROR_NORMAL: u32 = 1;
-        let name = to_wide("zapret");
-        let line = to_wide(command_line);
-        let deps = to_wide("BFE\0Tcpip\0"); // SCM MULTI_SZ, including the final double NUL.
-        let null = std::ptr::null();
-        let null_mut = std::ptr::null_mut();
-        match with_service("zapret", CHANGE_CONFIG, |svc| {
-            (unsafe {
-                ChangeServiceConfigW(
-                    svc,
-                    OWN_PROCESS,
-                    AUTO_START,
-                    ERROR_NORMAL,
-                    line.as_ptr(),
-                    null,
-                    null_mut,
-                    deps.as_ptr(),
-                    null,
-                    null,
-                    name.as_ptr(),
-                )
-            }) != 0
-        }) {
-            Ok(ok) => ok,
-            Err(1060) => {
-                const SCM_CREATE_SERVICE: u32 = 0x0002;
-                let scm = unsafe { OpenSCManagerW(null, null, SCM_CREATE_SERVICE) };
-                if scm == 0 {
-                    return false;
-                }
-                let svc = unsafe {
-                    CreateServiceW(
-                        scm,
-                        name.as_ptr(),
-                        name.as_ptr(),
-                        CHANGE_CONFIG,
-                        OWN_PROCESS,
-                        AUTO_START,
-                        ERROR_NORMAL,
-                        line.as_ptr(),
-                        null,
-                        null_mut,
-                        deps.as_ptr(),
-                        null,
-                        null,
-                    )
-                };
-                unsafe {
-                    if svc != 0 {
-                        CloseServiceHandle(svc);
-                    }
-                    CloseServiceHandle(scm);
-                }
-                svc != 0
-            }
-            Err(_) => false,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = command_line;
-        false
-    }
-}
-
-/// Starts an installed Windows service (`true` if started or already running).
-pub fn service_start(name: &str) -> bool {
-    #[cfg(windows)]
-    {
-        const SERVICE_START: u32 = 0x0010;
-        const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
-        with_service(name, SERVICE_START, |svc| {
-            let ok = unsafe { StartServiceW(svc, 0, std::ptr::null()) } != 0;
-            if ok {
-                true
-            } else {
-                std::io::Error::last_os_error().raw_os_error()
-                    == Some(ERROR_SERVICE_ALREADY_RUNNING)
-            }
-        })
-        .unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = name;
-        false
     }
 }
 
@@ -1033,6 +996,30 @@ mod tests {
             let found = find_running_exes(&["svchost.exe", "nonexistent_proc_xyz_123.exe"]);
             assert_eq!(found, vec!["svchost.exe"]);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_guard_kills_assigned_child_when_handle_closes() {
+        use std::os::windows::io::AsRawHandle;
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<JobExtendedLimitInformation>(), 144);
+        let job = JobGuard::kill_on_close().expect("create job object");
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        assert!(job.assign(child.as_raw_handle() as isize));
+        let started = std::time::Instant::now();
+        drop(job);
+        let _status = child.wait().expect("job must terminate the child");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "child outlived the job handle"
+        );
     }
 
     #[test]

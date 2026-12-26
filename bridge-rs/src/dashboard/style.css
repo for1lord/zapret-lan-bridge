@@ -1232,3 +1232,81 @@ main {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.switch {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  width: 42px;
+  height: 24px;
+  cursor: pointer;
+}
+.switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.switch input:disabled {
+  cursor: not-allowed;
+}
+.switch-track {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  background: #34383c;
+  border: 1px solid var(--border-strong);
+  transition: background-color 0.15s, border-color 0.15s;
+  pointer-events: none;
+}
+.switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  transition: transform 0.15s, background-color 0.15s;
+}
+.switch input:checked + .switch-track {
+  background: #1f5f3b;
+  border-color: var(--semantic-success);
+}
+.switch input:checked + .switch-track::after {
+  transform: translateX(18px);
+  background: var(--semantic-success);
+}
+.switch input:focus-visible + .switch-track {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 3px;
+}
+.switch input:disabled + .switch-track {
+  opacity: 0.55;
+}
+.service .switch-compact {
+  width: 36px;
+  height: 20px;
+}
+.service .switch-compact .switch-track::after {
+  width: 14px;
+  height: 14px;
+}
+.service .switch-compact input:checked + .switch-track::after {
+  transform: translateX(16px);
+}
+.service.is-off > span {
+  color: var(--text-muted);
+}
+.service.has-error .switch-track {
+  border-color: var(--accent-primary);
+}
+.side-hint {
+  margin-top: 6px;
+}
+.side-hint:empty {
+  display: none;
+}

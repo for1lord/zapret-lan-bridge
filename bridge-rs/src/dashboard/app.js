@@ -103,6 +103,7 @@
   }
   function dot(id, up, detail = "") {
     for (const node of [byId(id), ...$all(`[data-mirror="${id}"]`)]) {
+      if (!node) continue;
       node.classList.toggle("up", !!up);
       node.setAttribute("aria-label", up ? "Работает" : "Остановлен");
       node.title = detail || (up ? "Работает" : "Остановлен");
@@ -187,6 +188,99 @@
   }
   void readStatus();
 
+  // Unified runtime component switches in the sidebar (loopback PC only).
+  const componentsRoot = byId("components-sidebar");
+  const canEditComponents =
+    componentsRoot && componentsRoot.dataset.canEdit === "true";
+  const componentToggles = $all("[data-component-toggle]");
+  let componentsBusy = false;
+  function setComponentsBusy(busy) {
+    componentsBusy = busy;
+    componentToggles.forEach((input) => {
+      input.disabled = !canEditComponents || busy;
+    });
+  }
+  function setComponentsStatus(message) {
+    for (const id of ["components-status", "sidebar-components-status"]) {
+      const node = byId(id);
+      if (node) node.textContent = message;
+    }
+  }
+  function renderComponents(components) {
+    for (const component of components || []) {
+      for (const toggle of $all(`[data-component-toggle="${component.id}"]`)) {
+        toggle.checked = !!component.enabled;
+      }
+      const detail = componentsRoot
+        ? componentsRoot.querySelector(`[data-component-detail="${component.id}"]`)
+        : null;
+      const row = componentsRoot
+        ? componentsRoot.querySelector(`[data-component-row="${component.id}"]`)
+        : null;
+      const sidebarRow = document.querySelector(
+        `[data-sidebar-service="${component.id}"]`,
+      );
+      if (detail) {
+        detail.textContent = component.detail || component.endpoint || "";
+        detail.title = component.error || component.detail || "";
+      }
+      if (row) {
+        row.classList.toggle("is-on", !!component.enabled && !!component.active);
+        row.classList.toggle("is-off", !component.enabled);
+        row.classList.toggle("is-error", !!component.enabled && !component.active);
+      }
+      if (sidebarRow) {
+        sidebarRow.classList.toggle("is-off", !component.enabled);
+        sidebarRow.classList.toggle(
+          "has-error",
+          !!component.enabled && !component.active,
+        );
+        sidebarRow.title = component.detail || component.endpoint || "";
+      }
+    }
+  }
+  async function loadComponents() {
+    if (!canEditComponents || componentsBusy) return;
+    try {
+      const data = await getJson("/api/components");
+      if (data.ok) renderComponents(data.components || []);
+    } catch (_) {
+      setComponentsStatus("Не удалось получить состояние компонентов.");
+    }
+  }
+  if (canEditComponents) {
+    void loadComponents();
+    setInterval(() => {
+      void loadComponents();
+    }, 5000);
+    componentToggles.forEach((input) => {
+      input.addEventListener("change", async () => {
+        const id = input.dataset.componentToggle;
+        const enabled = input.checked;
+        setComponentsBusy(true);
+        setComponentsStatus("Применяем изменение…");
+        try {
+          const res = await getJson("/api/components", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, enabled }),
+          });
+          if (res.components) renderComponents(res.components);
+          setComponentsStatus(res.message || (res.ok ? "Готово." : "Ошибка."));
+          notify(res.ok ? "Компонент обновлён" : "Ошибка применения");
+        } catch (_) {
+          input.checked = !enabled;
+          for (const toggle of $all(`[data-component-toggle="${id}"]`)) {
+            toggle.checked = !enabled;
+          }
+          setComponentsStatus("Не удалось изменить компонент.");
+        } finally {
+          setComponentsBusy(false);
+        }
+      });
+    });
+  }
+
   async function readRules() {
     try {
       const lists = await getJson("/api/rules");
@@ -265,15 +359,17 @@
       });
     });
 
-    const renderServiceBadge = (active, strategy) => {
+    const renderServiceBadge = (active, strategy, enabled) => {
       const badge = byId("zc-service-badge");
       if (!badge) return;
       badge.classList.toggle("online", !!active);
-      badge.textContent = active
-        ? strategy
-          ? "Активна: " + strategy
-          : "Служба запущена"
-        : "Служба остановлена";
+      badge.textContent = !enabled
+        ? "Zapret выключен"
+        : active
+          ? strategy
+            ? "Активна: " + strategy
+            : "Zapret запущен"
+          : "Zapret не запущен";
     };
 
     const populateFakes = (fakes) => {
@@ -343,7 +439,21 @@
       const msg = byId("zc-settings-status");
       try {
         const data = await getJson("/api/zapret/config");
-        renderServiceBadge(data.service_active, data.active_strategy);
+        renderServiceBadge(
+          data.service_active,
+          data.active_strategy,
+          data.zapret_enabled,
+        );
+        const firewallBtn = byId("zc-btn-firewall");
+        if (firewallBtn && data.http_port) {
+          firewallBtn.textContent =
+            "Открыть порты " +
+            data.http_port +
+            "/" +
+            data.socks5_port +
+            "/" +
+            data.telegram_port;
+        }
 
         const stratSel = byId("zc-strategy");
         stratSel.replaceChildren();
@@ -442,7 +552,7 @@
       btnApply.disabled = true;
       btnSave.disabled = true;
       msg.textContent = applyService
-        ? "Применяем настройки и перезапускаем службу Zapret…"
+        ? "Применяем настройки Zapret…"
         : "Сохраняем профиль…";
       try {
         const payload = {
@@ -494,17 +604,19 @@
       const msg = byId("zc-settings-status");
       const btn = byId("zc-btn-stop");
       btn.disabled = true;
-      msg.textContent = "Останавливаем службу Zapret…";
+      msg.textContent = "Выключаем Zapret…";
       try {
-        const res = await getJson("/api/zapret/tools", {
+        const res = await getJson("/api/components", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "stop_service" }),
+          body: JSON.stringify({ id: "zapret", enabled: false }),
         });
-        msg.textContent = res.message;
+        if (res.components) renderComponents(res.components);
+        msg.textContent = res.message || "Zapret выключен.";
+        notify(res.ok ? "Zapret выключен" : "Проверьте сообщение");
         await loadZapretConfig();
       } catch (_) {
-        msg.textContent = "Не удалось остановить службу.";
+        msg.textContent = "Не удалось выключить Zapret.";
       } finally {
         btn.disabled = false;
       }
@@ -514,7 +626,7 @@
       const msg = byId("zc-fakes-status");
       const btn = byId("zc-btn-fakes-save");
       btn.disabled = true;
-      msg.textContent = "Заменяем шаблоны и перезапускаем службу…";
+      msg.textContent = "Заменяем шаблоны и применяем…";
       try {
         const res = await getJson("/api/zapret/fakes", {
           method: "POST",

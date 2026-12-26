@@ -476,9 +476,19 @@ impl ReplayWindow {
     }
 }
 
-/// Runs the Telegram FakeTLS Gateway listener on port 1443 (or configured address).
+/// Runs the Telegram FakeTLS Gateway listener on the configured address.
 pub async fn run_tg_gateway(config: TgGatewayConfig, metrics: Arc<ProxyMetrics>) -> io::Result<()> {
     let listener = TcpListener::bind(config.listen_addr).await?;
+    run_tg_gateway_with_listener(listener, config, metrics).await
+}
+
+/// Runs the Telegram gateway on an already-bound listener, so the unified runtime can
+/// start and stop the component without racing for the port.
+pub async fn run_tg_gateway_with_listener(
+    listener: TcpListener,
+    config: TgGatewayConfig,
+    metrics: Arc<ProxyMetrics>,
+) -> io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(
         crate::proxy::MAX_PROXY_CONNECTIONS,
     ));

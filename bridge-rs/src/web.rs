@@ -228,25 +228,42 @@ pub const DEFAULT_YANDEX_MOBILECONFIG: &str = r#"<?xml version="1.0" encoding="U
 </plist>
 "#;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WebConfig {
     pub proxy_port: u16,
+    pub socks5_port: u16,
     pub default_ip: String,
     pub base_dir: PathBuf,
     pub tg_port: u16,
     pub tg_secret: String,
     pub start_time: Instant,
+    pub runtime: Option<Arc<crate::runtime::Runtime>>,
+}
+
+impl std::fmt::Debug for WebConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebConfig")
+            .field("proxy_port", &self.proxy_port)
+            .field("socks5_port", &self.socks5_port)
+            .field("default_ip", &self.default_ip)
+            .field("base_dir", &self.base_dir)
+            .field("tg_port", &self.tg_port)
+            .field("has_runtime", &self.runtime.is_some())
+            .finish()
+    }
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
-            proxy_port: 8080,
+            proxy_port: crate::runtime::DEFAULT_HTTP_PORT,
+            socks5_port: crate::runtime::DEFAULT_SOCKS5_PORT,
             default_ip: pac::get_local_ip(),
             base_dir: PathBuf::from("."),
-            tg_port: 1443,
+            tg_port: crate::runtime::DEFAULT_TELEGRAM_PORT,
             tg_secret: String::new(),
             start_time: Instant::now(),
+            runtime: None,
         }
     }
 }
@@ -262,11 +279,13 @@ impl WebConfig {
     ) -> Self {
         Self {
             proxy_port,
+            socks5_port: crate::runtime::DEFAULT_SOCKS5_PORT,
             default_ip,
             base_dir,
             tg_port,
             tg_secret,
             start_time,
+            runtime: None,
         }
     }
 
@@ -336,20 +355,35 @@ impl WebState {
             }
         }
 
-        let (zapret_active, zapret_strategy) =
-            crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
-        let socks5_active = crate::access::is_tcp_port_listening(1080);
-        let tg_active = crate::access::is_tcp_port_listening(self.config.tg_port);
-
-        let fresh = ContoursStatus {
-            zapret_active,
-            zapret_strategy,
-            gateway_active: true,
-            http_port: self.config.proxy_port,
-            socks5_port: 1080,
-            socks5_active,
-            tg_active,
-            tg_port: self.config.tg_port,
+        let fresh = if let Some(runtime) = self.config.runtime.as_ref() {
+            let dpi = runtime.dpi_status();
+            let ports = runtime.ports();
+            ContoursStatus {
+                zapret_active: dpi.active,
+                zapret_strategy: dpi.strategy,
+                gateway_active: runtime.http_enabled(),
+                http_port: ports.http,
+                socks5_port: ports.socks5,
+                socks5_active: runtime.is_active(crate::runtime::ComponentId::Socks5),
+                tg_active: runtime.is_active(crate::runtime::ComponentId::Telegram),
+                tg_port: ports.telegram,
+            }
+        } else {
+            let (zapret_active, zapret_strategy) =
+                crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
+            let socks5_active =
+                crate::access::is_tcp_port_listening(self.config.socks5_port);
+            let tg_active = crate::access::is_tcp_port_listening(self.config.tg_port);
+            ContoursStatus {
+                zapret_active,
+                zapret_strategy,
+                gateway_active: true,
+                http_port: self.config.proxy_port,
+                socks5_port: self.config.socks5_port,
+                socks5_active,
+                tg_active,
+                tg_port: self.config.tg_port,
+            }
         };
 
         *self.contours_cache.write() = Some((Instant::now(), fresh.clone()));
@@ -457,6 +491,10 @@ pub fn create_web_router_with_router(
             "/api/zapret/tools",
             axum::routing::post(zapret_tools_post_handler),
         )
+        .route(
+            "/api/components",
+            get(components_get_handler).post(components_post_handler),
+        )
         .route("/", get(dashboard_handler))
         .route("/index.html", get(dashboard_handler))
         .fallback(fallback_404)
@@ -488,7 +526,10 @@ async fn pac_handler(State(state): State<Arc<WebState>>, req: Request) -> Respon
         state.config.proxy_port,
     );
 
-    let script = pac::generate_served_pac(&host, port, &state.config.base_dir);
+    let script = match state.config.runtime.as_ref() {
+        Some(runtime) if !runtime.http_enabled() => pac::generate_direct_pac().to_string(),
+        _ => pac::generate_served_pac(&host, port, &state.config.base_dir),
+    };
     let cl = script.len().to_string();
     (
         [
@@ -898,7 +939,11 @@ fn is_local_admin_request(
 struct ZapretConfigResponse {
     ok: bool,
     service_active: bool,
+    zapret_enabled: bool,
     active_strategy: String,
+    http_port: u16,
+    socks5_port: u16,
+    telegram_port: u16,
     /// Set when the applied preset can break the TLS handshake of phones/TVs (see
     /// `tls_risk_of_args`). Empty when the preset is safe.
     tls_risk: String,
@@ -980,39 +1025,67 @@ async fn zapret_config_get_handler(
 
     let base_dir = state.config.base_dir.clone();
     let proxy_port = state.config.proxy_port;
+    let socks5_port = state.config.socks5_port;
+    let tg_port = state.config.tg_port;
     let lan_ip = state.config.default_ip.clone();
+    let runtime = state.config.runtime.clone();
     let resp = tokio::task::spawn_blocking(move || {
-        let (service_active, active_strategy) =
-            crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
+        let (service_active, active_strategy, zapret_enabled, active_args) =
+            if let Some(rt) = runtime.as_ref() {
+                let dpi = rt.dpi_status();
+                (
+                    dpi.active,
+                    dpi.strategy,
+                    rt.is_enabled(crate::runtime::ComponentId::Zapret),
+                    rt.active_dpi_args(),
+                )
+            } else {
+                let (active, strategy) =
+                    crate::menu::query_zapret_service_fast().unwrap_or((false, String::new()));
+                let args = crate::win32::reg_get_sz(
+                    crate::win32::HKEY_LOCAL_MACHINE,
+                    r"System\CurrentControlSet\Services\zapret",
+                    "ImagePath",
+                );
+                (active, strategy, true, args)
+            };
+        let ports = runtime
+            .as_ref()
+            .map(|rt| rt.ports())
+            .unwrap_or(crate::runtime::GatewayPorts {
+                http: proxy_port,
+                socks5: socks5_port,
+                telegram: tg_port,
+            });
         let strategies = crate::menu::discover_zapret_strategies(&base_dir)
             .into_iter()
             .map(|(name, _)| name)
             .collect();
         let settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
         let fakes = crate::zapret_ctl::inspect_active_fakes(&base_dir);
-        let diagnostics = crate::zapret_ctl::run_system_diagnostics(&base_dir);
+        let diagnostics = crate::zapret_ctl::run_system_diagnostics(&base_dir, ports);
         // The applied preset is what the running winws.exe was started with, so the risk is read
-        // from the service image, not from the .bat that may have been edited since.
-        let tls_risk = crate::win32::reg_get_sz(
-            crate::win32::HKEY_LOCAL_MACHINE,
-            r"System\CurrentControlSet\Services\zapret",
-            "ImagePath",
-        )
-        .map(|image| {
-            if let Some(problems) = crate::zapret_ctl::startup_risk_of_args(&image) {
-                // Args that cannot start winws.exe are the more severe answer.
-                crate::zapret_ctl::startup_risk_hint(&problems)
-            } else {
-                crate::zapret_ctl::tls_risk_of_args(&image)
-                    .map(|reasons| crate::zapret_ctl::tls_risk_hint(&reasons))
-                    .unwrap_or_default()
-            }
-        })
-        .unwrap_or_default();
+        // from the live child arguments, not from the .bat that may have been edited since.
+        let tls_risk = active_args
+            .map(|image| {
+                if let Some(problems) = crate::zapret_ctl::startup_risk_of_args(&image) {
+                    // Args that cannot start winws.exe are the more severe answer.
+                    crate::zapret_ctl::startup_risk_hint(&problems)
+                } else {
+                    crate::zapret_ctl::tls_risk_of_args(&image)
+                        .map(|reasons| crate::zapret_ctl::tls_risk_hint(&reasons))
+                        .unwrap_or_default()
+                }
+            })
+            .unwrap_or_default();
         ZapretConfigResponse {
             ok: true,
             service_active,
+            zapret_enabled,
             active_strategy,
+            http_port: ports.http,
+            socks5_port: ports.socks5,
+            telegram_port: ports.telegram,
             tls_risk,
             strategies,
             settings,
@@ -1073,7 +1146,8 @@ async fn zapret_config_post_handler(
     let apply_service = payload.apply_service;
     let proxy_port = state.config.proxy_port;
     let pc_proxy_enabled = payload.pc_proxy_enabled;
-    let mut settings = payload.settings;
+    let runtime = state.config.runtime.clone();
+    let settings = payload.settings;
 
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         settings.save(&base_dir)?;
@@ -1109,8 +1183,16 @@ async fn zapret_config_post_handler(
             }
         }
         let mut message = if apply_service {
-            let applied = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings)?;
-            format!("Профиль сохранён и служба Zapret перезапущена со стратегией [{applied}].")
+            let rt = runtime
+                .as_ref()
+                .ok_or_else(|| "Движок Zapret доступен только в запущенном шлюзе.".to_string())?;
+            if rt.is_enabled(crate::runtime::ComponentId::Zapret) {
+                let applied = rt.restart_zapret_sync()?;
+                format!("Профиль сохранён и движок Zapret перезапущен со стратегией [{applied}].")
+            } else {
+                "Профиль сохранён. Zapret выключен — включите его переключателем компонентов."
+                    .to_string()
+            }
         } else {
             "Профиль настроек сохранён в zapret_settings.json.".to_string()
         };
@@ -1169,19 +1251,27 @@ async fn zapret_fakes_post_handler(
     }
 
     let base_dir = state.config.base_dir.clone();
+    let runtime = state.config.runtime.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<(crate::zapret_ctl::ActiveFakesStatus, String), String> {
         let fakes = crate::zapret_ctl::update_active_fakes(
             &base_dir,
             payload.discord_udp.as_deref(),
             payload.game_udp.as_deref(),
         )?;
-        if payload.restart_service && cfg!(windows) && crate::menu::is_admin() {
-            let mut settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
-            if let Ok(strat) = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings) {
-                return Ok((
-                    fakes,
-                    format!("Шаблоны заменены, служба Zapret перезапущена [{strat}]."),
-                ));
+        if payload.restart_service {
+            if let Some(rt) = runtime.as_ref() {
+                if rt.is_enabled(crate::runtime::ComponentId::Zapret) {
+                    return match rt.restart_zapret_sync() {
+                        Ok(strat) => Ok((
+                            fakes,
+                            format!("Шаблоны заменены, движок Zapret перезапущен [{strat}]."),
+                        )),
+                        Err(error) => Ok((
+                            fakes,
+                            format!("Шаблоны заменены, но перезапустить Zapret не удалось: {error}"),
+                        )),
+                    };
+                }
             }
         }
         Ok((
@@ -1269,6 +1359,7 @@ async fn zapret_tools_post_handler(
     }
 
     let base_dir = state.config.base_dir.clone();
+    let runtime = state.config.runtime.clone();
     let action = payload.action.trim().to_ascii_lowercase();
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         match action.as_str() {
@@ -1290,21 +1381,31 @@ async fn zapret_tools_post_handler(
                 if !cfg!(windows) || !crate::menu::is_admin() {
                     return Err("Требуются ОС Windows и права Администратора.".to_string());
                 }
-                if crate::menu::cmd_firewall() {
-                    Ok("Порты 8080/1080/1443 открыты для локальной сети (частный и общедоступный профиль).".to_string())
+                let ports = runtime
+                    .as_ref()
+                    .map(|rt| rt.ports())
+                    .unwrap_or_else(|| crate::runtime::RuntimeConfig::defaults(&base_dir).ports());
+                if crate::menu::cmd_firewall_for(&base_dir) {
+                    Ok(format!(
+                        "Порты {}/{}/{} открыты для локальной сети (частный и общедоступный профиль).",
+                        ports.http, ports.socks5, ports.telegram
+                    ))
                 } else {
                     Err("Не удалось добавить правила брандмауэра.".to_string())
                 }
             }
             "stop_service" => {
-                if !cfg!(windows) || !crate::menu::is_admin() {
-                    return Err("Требуются ОС Windows и права Администратора.".to_string());
-                }
-                if crate::menu::stop_zapret_service_gracefully() {
-                    Ok("Служба Zapret остановлена.".to_string())
-                } else {
-                    Err("Не удалось остановить службу Zapret.".to_string())
-                }
+                let rt = runtime
+                    .as_ref()
+                    .ok_or_else(|| "Шлюз не запущен в этом процессе.".to_string())?;
+                rt.stop_zapret_sync()
+            }
+            "restart_zapret" => {
+                let rt = runtime
+                    .as_ref()
+                    .ok_or_else(|| "Шлюз не запущен в этом процессе.".to_string())?;
+                rt.restart_zapret_sync()
+                    .map(|strategy| format!("Движок Zapret перезапущен [{strategy}]."))
             }
             "install_update" => {
                 if !cfg!(windows) || !crate::menu::is_admin() {
@@ -1335,9 +1436,17 @@ async fn zapret_tools_post_handler(
             "sync_rules" => {
                 let count = crate::menu::sync_hostlists(&base_dir)
                     .map_err(|e| format!("Ошибка синхронизации списков: {e}"))?;
-                if cfg!(windows) && crate::menu::is_admin() {
-                    let mut settings = crate::zapret_ctl::ZapretSettings::load(&base_dir);
-                    let _ = crate::zapret_ctl::apply_zapret_service(&base_dir, &mut settings);
+                if let Some(rt) = runtime.as_ref() {
+                    if rt.is_enabled(crate::runtime::ComponentId::Zapret) {
+                        return match rt.restart_zapret_sync() {
+                            Ok(strategy) => Ok(format!(
+                                "База доменов синхронизирована ({count} записей). Zapret перезапущен [{strategy}]."
+                            )),
+                            Err(error) => Ok(format!(
+                                "База доменов синхронизирована ({count} записей). Перезапуск Zapret не выполнен: {error}"
+                            )),
+                        };
+                    }
                 }
                 Ok(format!("База доменов синхронизирована ({count} записей)."))
             }
@@ -1360,6 +1469,122 @@ async fn zapret_tools_post_handler(
             Json(SimpleActionResponse {
                 ok: false,
                 message: format!("Внутренняя ошибка: {e}"),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ComponentToggleRequest {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+struct ComponentsResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    components: Vec<crate::runtime::ComponentStatus>,
+}
+
+async fn components_get_handler(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ComponentsResponse {
+                ok: false,
+                message: Some(
+                    "Управление компонентами доступно только в браузере на самом ПК со шлюзом."
+                        .into(),
+                ),
+                components: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
+    let Some(runtime) = state.config.runtime.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ComponentsResponse {
+                ok: false,
+                message: Some("Шлюз не запущен в этом процессе.".into()),
+                components: Vec::new(),
+            }),
+        )
+            .into_response();
+    };
+    Json(ComponentsResponse {
+        ok: true,
+        message: None,
+        components: runtime.component_statuses(),
+    })
+    .into_response()
+}
+
+async fn components_post_handler(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+    Json(payload): Json<ComponentToggleRequest>,
+) -> Response {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ComponentsResponse {
+                ok: false,
+                message: Some(
+                    "Переключать компоненты можно только в браузере на самом ПК со шлюзом."
+                        .into(),
+                ),
+                components: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
+    let Some(runtime) = state.config.runtime.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ComponentsResponse {
+                ok: false,
+                message: Some("Шлюз не запущен в этом процессе.".into()),
+                components: Vec::new(),
+            }),
+        )
+            .into_response();
+    };
+    let Some(id) = crate::runtime::ComponentId::parse(&payload.id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ComponentsResponse {
+                ok: false,
+                message: Some(format!("Неизвестный компонент: '{}'", payload.id)),
+                components: runtime.component_statuses(),
+            }),
+        )
+            .into_response();
+    };
+    let result = runtime.set_component(id, payload.enabled).await;
+    *state.contours_cache.write() = None;
+    let components = runtime.component_statuses();
+    match result {
+        Ok(message) => Json(ComponentsResponse {
+            ok: true,
+            message: Some(message),
+            components,
+        })
+        .into_response(),
+        Err(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(ComponentsResponse {
+                ok: false,
+                message: Some(message),
+                components,
             }),
         )
             .into_response(),
@@ -1513,6 +1738,12 @@ async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> 
         ""
     };
     let update = crate::updater::peek_cached_update().map(|release| release.tag_name);
+    let components = state
+        .config
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.component_statuses());
+    let contours = state.contours_status();
     (
         [
             ("Cache-Control", "no-store"),
@@ -1520,8 +1751,15 @@ async fn dashboard_handler(State(state): State<Arc<WebState>>, req: Request) -> 
             ("Referrer-Policy", "no-referrer"),
         ],
         Html(render_dashboard_html(
-            &host, port, secret, can_edit, state.config.start_time.elapsed().as_secs(),
-            &state.metrics.snapshot(), &state.contours_status(), update.as_deref(),
+            &host,
+            port,
+            secret,
+            can_edit,
+            state.config.start_time.elapsed().as_secs(),
+            &state.metrics.snapshot(),
+            &contours,
+            components.as_deref(),
+            update.as_deref(),
         )),
     ).into_response()
 }
@@ -1705,6 +1943,7 @@ fn render_dashboard_html(
     uptime_secs: u64,
     metrics: &MetricsSnapshot,
     contours: &ContoursStatus,
+    components: Option<&[crate::runtime::ComponentStatus]>,
     update: Option<&str>,
 ) -> String {
     let address = escape_html(&format!("{host}:{proxy_port}"));
@@ -1729,9 +1968,15 @@ fn render_dashboard_html(
         "<p class=\"hint\">Менять правила можно только на ПК со шлюзом.</p>"
     };
     let zapret_panel = if can_edit {
-        include_str!("dashboard/zapret_panel.html")
+        render_template(
+            include_str!("dashboard/zapret_panel.html"),
+            &[(
+                "ZC_PC_PAC",
+                &escape_html(&crate::system_proxy::pac_url(proxy_port)),
+            )],
+        )
     } else {
-        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret</h3></div></div><p class=\"hint\">Для настройки и диагностики откройте панель на ПК со шлюзом.</p></section>"
+        "<section class=\"panel zapret-center\" id=\"zapret-center\" aria-labelledby=\"zapret-center-title\"><div class=\"panel-head\"><span class=\"tile accent\"><svg class=\"icon\" aria-hidden=\"true\"><use href=\"#i-chip\"/></svg></span><div><h3 id=\"zapret-center-title\">Управление Zapret</h3></div></div><p class=\"hint\">Для настройки и диагностики откройте панель на ПК со шлюзом.</p></section>".to_string()
     };
     let state = |active| if active { "up" } else { "" };
     let state_text = |active| {
@@ -1739,6 +1984,19 @@ fn render_dashboard_html(
             "Работает"
         } else {
             "Остановлен"
+        }
+    };
+    let sidebar_editable = components.is_some() && can_edit;
+    let sidebar_disabled = if sidebar_editable { "" } else { "disabled" };
+    let sidebar_checked = |id: &str| {
+        if components
+            .and_then(|list| list.iter().find(|component| component.id == id))
+            .map(|component| component.enabled)
+            .unwrap_or(false)
+        {
+            "checked"
+        } else {
+            ""
         }
     };
     render_template(
@@ -1754,6 +2012,15 @@ fn render_dashboard_html(
             ("SOCKS_TEXT", state_text(contours.socks5_active)),
             ("TG", state(contours.tg_active)),
             ("TG_TEXT", state_text(contours.tg_active)),
+            (
+                "SIDEBAR_CAN_EDIT",
+                if sidebar_editable { "true" } else { "false" },
+            ),
+            ("SIDEBAR_DISABLED", sidebar_disabled),
+            ("SIDEBAR_ZAPRET_CHECKED", sidebar_checked("zapret")),
+            ("SIDEBAR_HTTP_CHECKED", sidebar_checked("http")),
+            ("SIDEBAR_SOCKS5_CHECKED", sidebar_checked("socks5")),
+            ("SIDEBAR_TELEGRAM_CHECKED", sidebar_checked("telegram")),
             ("VERSION", env!("CARGO_PKG_VERSION")),
             ("ACTIVE", &metrics.active_connections.to_string()),
             ("TOTAL", &metrics.total_connections.to_string()),
@@ -1761,7 +2028,7 @@ fn render_dashboard_html(
             ("UP", &format_bytes_human(metrics.bytes_client_to_remote)),
             ("UPTIME", &format_uptime_human(uptime_secs)),
             ("TELEGRAM", &telegram),
-            ("ZAPRET_PANEL", zapret_panel),
+            ("ZAPRET_PANEL", &zapret_panel),
             ("RULE_FORM", rule_form),
             (
                 "UPDATE_HIDDEN",
@@ -2298,6 +2565,179 @@ mod tests {
         );
         assert!(!crate::zapret_ctl::ZapretSettings::load(&dir).hostlist_auto_enabled);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn components_api_toggles_http_proxy_and_keeps_panel_available() {
+        let dir = std::env::temp_dir().join(format!(
+            "ztb_web_components_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let http_port = free_port();
+        let socks_port = free_port();
+        let tg_port = free_port();
+        let mut runtime_config = crate::runtime::RuntimeConfig::defaults(&dir);
+        runtime_config.isolated = true;
+        runtime_config.http_listen = format!("127.0.0.1:{http_port}").parse().unwrap();
+        runtime_config.socks5_listen = format!("127.0.0.1:{socks_port}").parse().unwrap();
+        runtime_config.telegram_listen = format!("127.0.0.1:{tg_port}").parse().unwrap();
+        runtime_config.settings.socks5_enabled = false;
+        runtime_config.settings.telegram_enabled = false;
+        runtime_config.settings.save(&dir).unwrap();
+
+        let router = Arc::new(crate::router::SmartRouter::new(&dir));
+        let metrics = Arc::new(ProxyMetrics::new());
+        let runtime = crate::runtime::Runtime::new(
+            runtime_config,
+            Arc::clone(&router),
+            Arc::clone(&metrics),
+            [0x11; 16],
+            None,
+        );
+        let mut config = WebConfig::new(
+            http_port,
+            "127.0.0.1".into(),
+            dir.clone(),
+            tg_port,
+            "dd00112233445566778899aabbccddeeff".into(),
+            Instant::now(),
+        );
+        config.socks5_port = socks_port;
+        config.runtime = Some(Arc::clone(&runtime));
+        let app = create_web_router_with_router(metrics, config, Some(router));
+
+        let local = |method: &str, uri: &str, body: Option<&str>| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(HOST, format!("127.0.0.1:{http_port}"))
+                .extension(WebPeer("127.0.0.1:56000".parse().unwrap()));
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            builder
+                .body(body.map(|value| Body::from(value.to_string())).unwrap_or_else(Body::empty))
+                .unwrap()
+        };
+
+        let get = app
+            .clone()
+            .oneshot(local("GET", "/api/components", None))
+            .await
+            .unwrap();
+        assert_eq!(get.status(), StatusCode::OK);
+        let body = to_bytes(get.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let http = json["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|component| component["id"] == "http")
+            .unwrap()
+            .clone();
+        assert_eq!(http["enabled"], true);
+        assert_eq!(http["endpoint"], format!("127.0.0.1:{http_port}"));
+
+        // Remote LAN clients cannot toggle components.
+        let remote = Request::builder()
+            .method("POST")
+            .uri("/api/components")
+            .header(HOST, format!("127.0.0.1:{http_port}"))
+            .header("content-type", "application/json")
+            .extension(WebPeer("192.168.1.50:56001".parse().unwrap()))
+            .body(Body::from(r#"{"id":"http","enabled":false}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(remote).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let off = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/components",
+                Some(r#"{"id":"http","enabled":false}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(off.status(), StatusCode::OK);
+        let body = to_bytes(off.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(
+            json["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|component| component["id"] == "http")
+                .unwrap()["enabled"],
+            false
+        );
+        let pac = app
+            .clone()
+            .oneshot(local("GET", "/proxy.pac", None))
+            .await
+            .unwrap();
+        let pac_body = to_bytes(pac.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&pac_body).unwrap(),
+            crate::pac::generate_direct_pac()
+        );
+        let status = app
+            .clone()
+            .oneshot(local("GET", "/api/status", None))
+            .await
+            .unwrap();
+        let body = to_bytes(status.into_body(), 1024 * 1024).await.unwrap();
+        let parsed: SystemStatusResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!parsed.contours.gateway_active);
+
+        // Panel remains served while the HTTP proxy component is off.
+        let panel = app
+            .clone()
+            .oneshot(local("GET", "/", None))
+            .await
+            .unwrap();
+        assert_eq!(panel.status(), StatusCode::OK);
+        let panel_body = to_bytes(panel.into_body(), 1024 * 1024).await.unwrap();
+        let html = std::str::from_utf8(&panel_body).unwrap();
+        assert!(html.contains("id=\"components-sidebar\""));
+        assert!(!html.contains("id=\"components\""));
+        assert!(html.contains("data-component-toggle=\"http\""));
+        assert!(html.contains("data-sidebar-service=\"http\""));
+        assert!(html.contains("data-sidebar-toggle=\"http\""));
+        assert!(!html.contains("@@"));
+
+        let on = app
+            .clone()
+            .oneshot(local(
+                "POST",
+                "/api/components",
+                Some(r#"{"id":"http","enabled":true}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(on.status(), StatusCode::OK);
+        let pac = app
+            .clone()
+            .oneshot(local("GET", "/proxy.pac", None))
+            .await
+            .unwrap();
+        let pac_body = to_bytes(pac.into_body(), 1024 * 1024).await.unwrap();
+        assert!(std::str::from_utf8(&pac_body).unwrap().contains("PROXY"));
+
+        runtime.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

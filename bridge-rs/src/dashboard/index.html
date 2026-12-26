@@ -40,12 +40,13 @@
   <aside class="sidebar" aria-label="Состояние узла">
     <div class="side-brand"><strong>Zapret Bridge</strong><span>Шлюз локальной сети</span></div>
     <div class="device"><svg class="icon" aria-hidden="true"><use href="#i-chip"/></svg><div><strong>Локальный узел</strong><code>@@ADDRESS@@</code></div></div>
-    <div class="side-group">
+    <div class="side-group" id="components-sidebar" data-can-edit="@@SIDEBAR_CAN_EDIT@@">
       <h2 class="eyebrow">Состояние служб</h2>
-      <div class="service"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>Zapret</span><span class="dot @@ZAPRET@@" id="cnt-zapret" role="img" aria-label="@@ZAPRET_TEXT@@" title="@@STRATEGY@@"></span></div>
-      <div class="service"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span>HTTP</span><span class="dot up" id="cnt-gateway" role="img" aria-label="Работает"></span></div>
-      <div class="service"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>SOCKS5</span><span class="dot @@SOCKS@@" id="cnt-socks" role="img" aria-label="@@SOCKS_TEXT@@"></span></div>
-      <div class="service"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg><span>Telegram</span><span class="dot @@TG@@" id="cnt-tg" role="img" aria-label="@@TG_TEXT@@"></span></div>
+      <div class="service" data-sidebar-service="zapret" id="cnt-zapret" title="@@STRATEGY@@"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>Zapret</span><label class="switch switch-compact" title="Zapret"><input type="checkbox" data-component-toggle="zapret" data-sidebar-toggle="zapret" @@SIDEBAR_ZAPRET_CHECKED@@ @@SIDEBAR_DISABLED@@ aria-label="Zapret"><span class="switch-track"></span></label></div>
+      <div class="service" data-sidebar-service="http" id="cnt-gateway"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span>HTTP-прокси</span><label class="switch switch-compact" title="HTTP-прокси"><input type="checkbox" data-component-toggle="http" data-sidebar-toggle="http" @@SIDEBAR_HTTP_CHECKED@@ @@SIDEBAR_DISABLED@@ aria-label="HTTP-прокси"><span class="switch-track"></span></label></div>
+      <div class="service" data-sidebar-service="socks5" id="cnt-socks"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>SOCKS5</span><label class="switch switch-compact" title="SOCKS5"><input type="checkbox" data-component-toggle="socks5" data-sidebar-toggle="socks5" @@SIDEBAR_SOCKS5_CHECKED@@ @@SIDEBAR_DISABLED@@ aria-label="SOCKS5"><span class="switch-track"></span></label></div>
+      <div class="service" data-sidebar-service="telegram" id="cnt-tg"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg><span>Telegram</span><label class="switch switch-compact" title="Telegram"><input type="checkbox" data-component-toggle="telegram" data-sidebar-toggle="telegram" @@SIDEBAR_TELEGRAM_CHECKED@@ @@SIDEBAR_DISABLED@@ aria-label="Telegram"><span class="switch-track"></span></label></div>
+      <p class="hint side-hint" id="sidebar-components-status" role="status"></p>
     </div>
     <div class="side-foot"><span>Bridge Core</span><code>v@@VERSION@@</code></div>
   </aside>
@@ -75,7 +76,7 @@
     </div>
     <div class="compact-services panel" aria-label="Состояние служб">
       <span><i class="dot @@ZAPRET@@" data-mirror="cnt-zapret" role="img" aria-label="@@ZAPRET_TEXT@@"></i> Zapret</span>
-      <span><i class="dot up" data-mirror="cnt-gateway" role="img" aria-label="Работает"></i> HTTP</span>
+      <span><i class="dot up" data-mirror="cnt-gateway" role="img" aria-label="Работает"></i> HTTP-прокси</span>
       <span><i class="dot @@SOCKS@@" data-mirror="cnt-socks" role="img" aria-label="@@SOCKS_TEXT@@"></i> SOCKS5</span>
       <span><i class="dot @@TG@@" data-mirror="cnt-tg" role="img" aria-label="@@TG_TEXT@@"></i> Telegram</span>
     </div>

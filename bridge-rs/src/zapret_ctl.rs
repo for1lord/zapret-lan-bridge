@@ -117,7 +117,9 @@ impl ZapretSettings {
     pub fn load(base_dir: &Path) -> Self {
         let path = base_dir.join(SETTINGS_FILENAME);
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(mut parsed) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut parsed) =
+                serde_json::from_str::<Self>(raw.trim_start_matches('\u{feff}'))
+            {
                 if validate_port_spec(&parsed.game_tcp_ports).is_err() {
                     parsed.game_tcp_ports = "1024-65535".to_string();
                 }
@@ -593,68 +595,11 @@ pub fn startup_risk_hint(problems: &str) -> String {
     )
 }
 
-/// Explains *why* a strategy did not start, instead of only saying that it did not.
-///
-/// The service gives no output of its own: `winws.exe` starts as a child, prints why it refuses the
-/// arguments, and exits; the SCM only records a stop with an error code. Running the same command
-/// once by hand turns that silence into the actual message (a missing `WinDivert64.sys`, an
-/// unparsable `--filter`, an unknown `--dpi-desync` value, a locked fake blob) plus the exit code.
-fn strategy_failure_message(
-    base_dir: &Path,
-    strategy: &str,
-    winws_exe: &Path,
-    args: &str,
-) -> String {
-    let mut message = format!("Стратегия «{strategy}» не запустилась: winws.exe завершился сразу после старта.");
-    if let Some(state) = crate::win32::service_state("zapret").ok().flatten() {
-        message.push_str(&format!(" Состояние службы Zapret: {state}."));
-    }
-
-    let output = {
-        let mut cmd = Command::new(winws_exe);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.args(split_command_line(args)).current_dir(base_dir).output()
-    };
-
-    match output {
-        Ok(out) => {
-            let code = out
-                .status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "неизвестен".to_string());
-            let text = collect_winws_output(&out.stdout, &out.stderr);
-            message.push_str(&format!(" Код выхода: {code}."));
-            if !text.is_empty() {
-                message.push_str(" Вывод winws.exe: ");
-                message.push_str(&text);
-            } else {
-                message.push_str(" winws.exe ничего не вывел: чаще всего это отсутствующий или не подписанный bin\\WinDivert64.sys, либо ошибка в аргументах стратегии.");
-            }
-        }
-        Err(e) => {
-            message.push_str(&format!(" Не удалось запустить winws.exe для проверки: {e}."));
-        }
-    }
-
-    // The service log and the driver state answer the two remaining cases.
-    if let Some(driver) = crate::win32::service_state("WinDivert").ok().flatten() {
-        message.push_str(&format!(" Драйвер WinDivert: состояние {driver}."));
-    } else {
-        message.push_str(" Драйвер WinDivert не зарегистрирован: установите пакет заново (bin\\WinDivert64.sys).");
-    }
-    if let Some(event) = recent_windivert_log() {
-        message.push_str(&format!(" Журнал Windows: {event}"));
-    }
-    message
-}
-
 /// Splits a `winws.exe` argument string the way the Windows command line parser does.
 ///
 /// Quotes are removed and their content kept together, so a path with a space stays one argument;
 /// this is what the service itself receives, so the manual run reproduces it exactly.
-fn split_command_line(args: &str) -> Vec<String> {
+pub(crate) fn split_command_line(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut in_quote = false;
@@ -684,7 +629,7 @@ fn split_command_line(args: &str) -> Vec<String> {
 }
 
 /// Takes the last few lines of `winws.exe` output: the error is at the end, the banner at the start.
-fn collect_winws_output(stdout: &[u8], stderr: &[u8]) -> String {
+pub(crate) fn collect_winws_output(stdout: &[u8], stderr: &[u8]) -> String {
     let mut lines: Vec<String> = String::from_utf8_lossy(stdout)
         .lines()
         .chain(String::from_utf8_lossy(stderr).lines())
@@ -700,38 +645,6 @@ fn collect_winws_output(stdout: &[u8], stderr: &[u8]) -> String {
     } else {
         joined
     }
-}
-
-/// Reads the newest "Application" log record about WinDivert or winws.
-///
-/// The service itself discards the child's output, but WinDivert reports its own failures to the
-/// Windows event log (unsigned driver, blocked by policy, service start failure). That message is
-/// usually the whole answer to "the strategy does not start", and it survives the process.
-fn recent_windivert_log() -> Option<String> {
-    let mut cmd = Command::new("powershell");
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$e = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -like '*WinDivert*' -or $_.Message -like '*WinDivert*' -or $_.Message -like '*winws*' } | Select-Object -First 1; if ($e) { Write-Output ($e.TimeCreated.ToString('HH:mm:ss') + ' ' + ($e.Message -replace '\\s+', ' ')) }",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    Some(if text.chars().count() > 400 {
-        text.chars().take(400).collect()
-    } else {
-        text
-    })
 }
 
 /// Preset flags that make `winws` hand the client a fake TLS handshake instead of the server's.
@@ -776,132 +689,6 @@ pub fn tls_risk_hint(reasons: &str) -> String {
          а на iPhone появляется ERR_SSL_PROTOCOL_ERROR. Если сайт не открывается на телефоне — выберите \
          стратегию без «FAKE TLS AUTO», например ALT11."
     )
-}
-
-/// Applies `settings` and installs/restarts the `zapret` Windows service with the selected strategy.
-pub fn apply_zapret_service(base_dir: &Path, settings: &mut ZapretSettings) -> Result<String, String> {
-    if !cfg!(windows) {
-        return Err("Управление системной службой Zapret доступно только в ОС Windows.".to_string());
-    }
-    if !menu::is_admin() {
-        return Err("Требуются права Администратора (запустите шлюз от имени Администратора).".to_string());
-    }
-
-    let strategies = menu::discover_zapret_strategies(base_dir);
-    if strategies.is_empty() {
-        return Err("В папке presets не найдено ни одного .bat файла стратегии.".to_string());
-    }
-
-    let (_, current_reg_strat) = menu::get_zapret_service_status();
-    let target_query = if !settings.selected_strategy.trim().is_empty() {
-        settings.selected_strategy.trim().to_string()
-    } else if !current_reg_strat.trim().is_empty() {
-        current_reg_strat.trim().to_string()
-    } else {
-        strategies[0].0.clone()
-    };
-
-    let clean_low = target_query.to_lowercase();
-    let matched = strategies
-        .iter()
-        .find(|(name, _)| {
-            let n = name.to_lowercase();
-            n == clean_low || n == format!("general ({clean_low})")
-        })
-        .ok_or_else(|| format!("Стратегия '{target_query}' не найдена в папке presets."))?;
-
-    let selected_name = matched.0.clone();
-    let selected_bat = matched.1.clone();
-    settings.selected_strategy = selected_name.clone();
-    settings.save(base_dir)?;
-
-    let winws_exe = [
-        base_dir.join("bin").join("winws.exe"),
-        base_dir.join("winws.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
-    .ok_or_else(|| "Исполняемый файл bin\\winws.exe не найден.".to_string())?;
-
-    let bin_dir = winws_exe.parent().unwrap_or(base_dir);
-    let lists_dir = base_dir.join("lists");
-    if !lists_dir.is_dir() {
-        return Err(format!("Папка списков не найдена: {}", lists_dir.display()));
-    }
-
-    let parsed_args = build_strategy_args_with_settings(
-        base_dir,
-        &selected_bat,
-        bin_dir,
-        &lists_dir,
-        settings,
-    )
-    .ok_or_else(|| format!("Не удалось разобрать параметры запуска из '{}'.", selected_name))?;
-
-    if parsed_args.contains("--dpi-desync-fooling=ts") {
-        let _ = enable_tcp_timestamps();
-    }
-    // Reported, not refused: the preset is the user's choice, but the consequence must be visible
-    // before they spend an evening debugging a phone.
-    if settings.warn_on_tls_risky_strategy {
-        if let Some(problems) = startup_risk_of_args(&parsed_args) {
-            eprintln!("[!] {}", startup_risk_hint(&problems));
-        }
-        if let Some(reasons) = tls_risk_of_args(&parsed_args) {
-            eprintln!("[!] {}", tls_risk_hint(&reasons));
-        }
-    }
-
-    let full_bin_path = format!("\"{}\" {}", winws_exe.to_string_lossy(), parsed_args);
-
-    // The WinDivert driver is left in place: the next winws.exe reuses it.
-    if !menu::stop_zapret_service_only() {
-        return Err("Не удалось остановить текущую службу Zapret перед перенастройкой.".to_string());
-    }
-    if !win32::configure_zapret_service(&full_bin_path) {
-        return Err("Не удалось обновить конфигурацию службы Zapret в SCM.".to_string());
-    }
-
-    #[cfg(windows)]
-    {
-        let _ = win32::reg_set_sz(
-            win32::HKEY_LOCAL_MACHINE,
-            r"System\CurrentControlSet\Services\zapret",
-            "zapret-discord-youtube",
-            &selected_name,
-        );
-        let mut sc = Command::new("sc");
-        sc.creation_flags(CREATE_NO_WINDOW);
-        let _ = sc
-            .args([
-                "failure",
-                "zapret",
-                "reset=",
-                "86400",
-                "actions=",
-                "restart/2000/restart/5000//",
-            ])
-            .output();
-    }
-
-    if !win32::service_start("zapret") {
-        return Err("Не удалось запустить службу Zapret. Проверьте драйвер WinDivert.".to_string());
-    }
-
-    // The failure this catches matters: with a wrong argument file the service accepts the start and
-    // immediately stops, and then the panel shows a red dot with nothing explaining why.
-    if !win32::service_wait_running("zapret", Duration::from_secs(12))
-        && !win32::is_process_running("winws.exe")
-    {
-        return Err(strategy_failure_message(
-            base_dir,
-            &selected_name,
-            &winws_exe,
-            &parsed_args,
-        ));
-    }
-
-    Ok(selected_name)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1064,8 +851,10 @@ impl InboundRulesState {
             return "Правила брандмауэра не проверены.".into();
         }
         if self.all_ok() {
+            let ports: Vec<&str> = self.rules.iter().map(|rule| rule.port.as_str()).collect();
             return format!(
-                "Правила для 8080/1080/1443 есть и действуют для частного и общедоступного профиля. Проверьте с телефона: {pac_url} должен открываться."
+                "Правила для {} есть и действуют для частного и общедоступного профиля. Проверьте с телефона: {pac_url} должен открываться.",
+                ports.join("/")
             );
         }
         let private_only: Vec<&str> = self
@@ -1141,14 +930,10 @@ pub fn parse_inbound_rule(output: &str, name: &str, port: &str) -> InboundRuleSt
     state
 }
 
-/// Reads the three gateway rules from the firewall.
-pub fn inspect_inbound_rules() -> InboundRulesState {
+/// Reads the three gateway rules for the active ports from the firewall.
+pub fn inspect_inbound_rules(ports: crate::runtime::GatewayPorts) -> InboundRulesState {
     let mut rules = Vec::new();
-    for (name, port) in [
-        ("Zapret TV Bridge (8080)", "8080"),
-        ("Zapret TV Bridge SOCKS5 (1080)", "1080"),
-        ("Zapret TV Bridge Telegram (1443)", "1443"),
-    ] {
+    for (name, port) in crate::runtime::firewall_rules(ports) {
         let mut cmd = Command::new("netsh");
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1165,7 +950,7 @@ pub fn inspect_inbound_rules() -> InboundRulesState {
         let text = out
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_default();
-        rules.push(parse_inbound_rule(&text, name, port));
+        rules.push(parse_inbound_rule(&text, &name, &port));
     }
     InboundRulesState { rules }
 }
@@ -1330,7 +1115,10 @@ fn profile_identity(seed: &str) -> (String, String) {
 }
 
 /// Runs non-destructive system & conflict diagnostics inspired by Flowseal `service.bat` (up to `2.0.0`).
-pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
+pub fn run_system_diagnostics(
+    base_dir: &Path,
+    ports: crate::runtime::GatewayPorts,
+) -> Vec<DiagnosticItem> {
     let mut items = Vec::new();
 
     if !cfg!(windows) {
@@ -1350,9 +1138,9 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         title: "Права Администратора".into(),
         level: if admin { "ok".into() } else { "warn".into() },
         detail: if admin {
-            "Процесс запущен с правами Администратора (управление службой Zapret доступно).".into()
+            "Процесс запущен с правами Администратора (управление движком Zapret доступно).".into()
         } else {
-            "Шлюз запущен без прав Администратора. Чтение статуса работает, но переустановка службы потребует перезапуска от имени Администратора.".into()
+            "Шлюз запущен без прав Администратора. Чтение статуса работает, но запуск движка Zapret потребует перезапуска от имени Администратора.".into()
         },
     });
 
@@ -1365,7 +1153,7 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
         detail: if bfe_running {
             "Служба Base Filtering Engine активна (RUNNING).".into()
         } else {
-            "Служба BFE не запущена! Без неё драйвер WinDivert и служба Zapret работать не смогут.".into()
+            "Служба BFE не запущена! Без неё драйвер WinDivert и движок Zapret работать не смогут.".into()
         },
     });
 
@@ -1491,17 +1279,14 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
 
     // 8. What a LAN device actually gets: the PAC must be reachable and the proxy must connect.
     let lan_ip = crate::pac::get_local_ip();
-    let pac_url = format!("http://{lan_ip}:8080/proxy.pac");
-    let pac_ok = TcpStream::connect_timeout(
-        &format!("{lan_ip}:8080")
-            .parse()
-            .unwrap_or_else(|_| std::net::SocketAddr::from(([192, 168, 0, 1], 8080))),
-        Duration::from_millis(1200),
-    )
-    .is_ok();
+    let pac_url = format!("http://{lan_ip}:{}/proxy.pac", ports.http);
+    let probe_addr = format!("{lan_ip}:{}", ports.http)
+        .parse()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([192, 168, 0, 1], ports.http)));
+    let pac_ok = TcpStream::connect_timeout(&probe_addr, Duration::from_millis(1200)).is_ok();
     // Firewall: a phone on an "Общедоступная" network cannot reach the gateway at all, which is
     // what "auto and manual both fail" looks like.
-    let rules = inspect_inbound_rules();
+    let rules = inspect_inbound_rules(ports);
     items.push(DiagnosticItem {
         id: "lan_firewall".into(),
         title: "Доступ с телефона и телевизора".into(),
@@ -1532,7 +1317,8 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
             )
         } else {
             format!(
-                "Порт 8080 не отвечает на {lan_ip}. Проверьте правило брандмауэра для частной сети: без него телефон не получит PAC и не сможет ходить через шлюз."
+                "Порт {} не отвечает на {lan_ip}. Проверьте правило брандмауэра для частной сети: без него телефон не получит PAC и не сможет ходить через шлюз.",
+                ports.http
             )
         },
     });
@@ -1557,7 +1343,10 @@ pub fn run_system_diagnostics(base_dir: &Path) -> Vec<DiagnosticItem> {
                 None => "Задача Планировщика Zapret_TV_Bridge найдена: шлюз стартует автоматически.".into(),
             }
         } else {
-            "Автозапуск не настроен: после перезагрузки шлюз не поднимется сам, и локальная панель, PAC и прокси на 8080 будут недоступны. Нажмите «Включить автозапуск».".into()
+            format!(
+                "Автозапуск не настроен: после перезагрузки шлюз не поднимется сам, и локальная панель, PAC и прокси на {} будут недоступны. Нажмите «Включить автозапуск».",
+                ports.http
+            )
         },
     });
 
