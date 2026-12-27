@@ -718,24 +718,19 @@ fn select_candidates(mut public: Vec<Candidate>, system: Vec<Candidate>) -> Vec<
     public
 }
 
-pub const SOCKET_BUF_SIZE: usize = 128 * 1024; // 128 KB OS socket buffer
-
-/// Configures socket options: `TCP_NODELAY`, keepalive (30s/10s), and receive/send buffers.
-pub fn tune_socket_with_buf(stream: &TcpStream, buf_size: usize) {
+/// Configures socket options: `TCP_NODELAY` and keepalive (30s/10s).
+///
+/// SO_RCVBUF/SO_SNDBUF are deliberately left unset: on Windows an explicit value disables
+/// receive-window auto-tuning and dynamic send buffering, which caps a single long-RTT flow far
+/// below gigabit speed.
+pub fn tune_socket(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock = socket2::SockRef::from(stream);
-    let _ = sock.set_recv_buffer_size(buf_size);
-    let _ = sock.set_send_buffer_size(buf_size);
 
     let mut keepalive = socket2::TcpKeepalive::new();
     keepalive = keepalive.with_time(Duration::from_secs(30));
     keepalive = keepalive.with_interval(Duration::from_secs(10));
     let _ = sock.set_tcp_keepalive(&keepalive);
-}
-
-/// Configures socket options with the default 128 KB receive/send buffers.
-pub fn tune_socket(stream: &TcpStream) {
-    tune_socket_with_buf(stream, SOCKET_BUF_SIZE);
 }
 
 async fn connect_one(ip: IpAddr, port: u16) -> Option<TcpStream> {

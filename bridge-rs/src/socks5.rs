@@ -41,13 +41,10 @@ pub const REP_ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Buffer sizes for asymmetric zero-copy relay:
-/// Upstream (client -> remote): 16 KB (HTTP requests / small packets)
-/// Downstream (remote -> client): 64 KB (high-throughput 4K media chunks)
-pub const UPSTREAM_BUF_SIZE: usize = 16 * 1024;
-pub const DOWNSTREAM_BUF_SIZE: usize = 64 * 1024;
-
-/// Socket buffer size: 128 KB for high-throughput 4K streaming
-pub const SOCKET_BUF_SIZE: usize = 128 * 1024;
+/// Upstream (client -> remote): 64 KB (uploads)
+/// Downstream (remote -> client): 256 KB (high-throughput 4K media chunks)
+pub const UPSTREAM_BUF_SIZE: usize = 64 * 1024;
+pub const DOWNSTREAM_BUF_SIZE: usize = 256 * 1024;
 
 /// Destination target parsed from SOCKS5 CONNECT request
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -66,7 +63,7 @@ impl Socks5Target {
 }
 
 pub fn tune_socket(stream: &TcpStream) {
-    dns::tune_socket_with_buf(stream, SOCKET_BUF_SIZE);
+    dns::tune_socket(stream);
 }
 
 /// Negotiates SOCKS5 authentication method (RFC 1928 Section 3).
@@ -489,8 +486,8 @@ pub fn bind_proxy_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListen
     set_exclusive_address_use(&socket)?;
     #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
-    let _ = socket.set_recv_buffer_size(SOCKET_BUF_SIZE as u32);
-    let _ = socket.set_send_buffer_size(SOCKET_BUF_SIZE as u32);
+    // No fixed SO_RCVBUF/SO_SNDBUF here: accepted sockets inherit them and static sizes disable
+    // Windows TCP auto-tuning, limiting gigabit flows on high-RTT links.
     socket.bind(addr)?;
     socket.listen(1024)
 }

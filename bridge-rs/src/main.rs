@@ -149,7 +149,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         zapret_tv_bridge_rs::win32::detach_daemon_console();
     }
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
         .thread_name("bridge-worker")
         .thread_stack_size(2 * 1024 * 1024)
         .enable_all()
