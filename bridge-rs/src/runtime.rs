@@ -325,8 +325,128 @@ impl Drop for RunningDpi {
     }
 }
 
+#[cfg(any(windows, test))]
+fn start_with_windivert<T>(
+    mut state: impl FnMut() -> Result<Option<u32>, i32>,
+    mut launch: impl FnMut() -> Result<T, (bool, String)>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, String> {
+    const SERVICE_STOP_PENDING: u32 = 3;
+    const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+    // The old handle can close after winws exits. Never delete or enable a shared driver.
+    let mut polls = 100;
+    let mut delays = [250, 500, 1000].into_iter();
+    loop {
+        while matches!(
+            state(),
+            Ok(Some(SERVICE_STOP_PENDING)) | Err(ERROR_SERVICE_MARKED_FOR_DELETE)
+        ) {
+            if polls == 0 {
+                return Err("Windows не завершила остановку WinDivert за 10 секунд. Проверьте состояние службы WinDivert и повторите запуск.".into());
+            }
+            polls -= 1;
+            sleep(Duration::from_millis(100));
+        }
+        match launch() {
+            Ok(run) => return Ok(run),
+            Err((false, message)) => return Err(message),
+            Err((true, message)) => match delays.next() {
+                Some(ms) => sleep(Duration::from_millis(ms)),
+                None => return Err(message),
+            },
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn retry_windivert(code: Option<i32>, output: &[u8]) -> bool {
+    code == Some(34)
+        && String::from_utf8_lossy(output)
+            .to_ascii_lowercase()
+            .contains("windivert: error opening filter")
+}
+
+#[cfg(windows)]
+fn launch_winws(
+    base_dir: &Path,
+    winws_exe: &Path,
+    parsed_args: &str,
+    selected_name: &str,
+) -> Result<RunningDpi, (bool, String)> {
+    let log_path = base_dir.join(WINWS_LOG_FILENAME);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .ok();
+    let mut cmd = Command::new(winws_exe);
+    cmd.args(zapret_ctl::split_command_line(parsed_args))
+        .current_dir(base_dir)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let logging = log.is_some();
+    if let Some(file) = log {
+        if let Ok(clone) = file.try_clone() {
+            cmd.stdout(Stdio::from(clone));
+        } else {
+            cmd.stdout(Stdio::null());
+        }
+        cmd.stderr(Stdio::from(file));
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| (false, format!("Не удалось запустить winws.exe: {e}")))?;
+    let job = match win32::JobGuard::kill_on_close() {
+        Some(job) => {
+            if job.assign(child.as_raw_handle() as isize) {
+                Some(job)
+            } else {
+                eprintln!("[Zapret] Could not bind winws.exe to the parent job object");
+                None
+            }
+        }
+        None => None,
+    };
+
+    let mut run = RunningDpi {
+        child,
+        job,
+        strategy: selected_name.to_owned(),
+        args: parsed_args.to_owned(),
+        started_at: Instant::now(),
+    };
+    std::thread::sleep(Duration::from_millis(900));
+    let status = match run.child.try_wait() {
+        Ok(None) => return Ok(run),
+        Ok(Some(status)) => status,
+        Err(e) => return Err((false, format!("Не удалось проверить winws.exe: {e}"))),
+    };
+    let bytes = if logging {
+        std::fs::read(log_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let retry = retry_windivert(status.code(), &bytes);
+    let code = status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "неизвестен".into());
+    let output = zapret_ctl::collect_winws_output(&bytes, b"");
+    let detail = if output.is_empty() {
+        "winws.exe ничего не вывел: чаще всего это отсутствующий bin\\WinDivert64.sys, нехватка прав или конфликт с другим DPI.".to_string()
+    } else {
+        format!("Вывод winws.exe: {output}")
+    };
+    Err((retry, format!("Стратегия «{selected_name}» не запустилась: winws.exe завершился сразу после старта (код {code}). {detail}")))
+}
+
 pub struct DpiManager {
     base_dir: PathBuf,
+    lifecycle: Mutex<()>,
     inner: Mutex<Option<RunningDpi>>,
     last_error: Mutex<Option<String>>,
 }
@@ -335,6 +455,7 @@ impl DpiManager {
     pub fn new(base_dir: &Path) -> Self {
         Self {
             base_dir: base_dir.to_path_buf(),
+            lifecycle: Mutex::new(()),
             inner: Mutex::new(None),
             last_error: Mutex::new(None),
         }
@@ -401,6 +522,11 @@ impl DpiManager {
     }
 
     pub fn stop(&self) {
+        let _guard = self.lifecycle.lock();
+        self.stop_locked();
+    }
+
+    fn stop_locked(&self) {
         if let Some(run) = self.inner.lock().take() {
             drop(run);
         }
@@ -428,11 +554,12 @@ impl DpiManager {
                 self.note_error(msg.clone());
                 return Err(msg);
             }
+            let _guard = self.lifecycle.lock();
             if let Err(error) = self.take_over_legacy() {
                 self.note_error(error.clone());
                 return Err(error);
             }
-            self.stop();
+            self.stop_locked();
 
             let base_dir = self.base_dir.as_path();
             let strategies = menu::discover_zapret_strategies(base_dir);
@@ -509,90 +636,18 @@ impl DpiManager {
 
             cleanup_stale_winws(base_dir);
 
-            let log_path = base_dir.join(WINWS_LOG_FILENAME);
-            let log = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&log_path)
-                .ok();
-            let mut cmd = Command::new(&winws_exe);
-            cmd.args(zapret_ctl::split_command_line(&parsed_args))
-                .current_dir(base_dir)
-                .stdin(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW);
-            if let Some(file) = log {
-                if let Ok(clone) = file.try_clone() {
-                    cmd.stdout(Stdio::from(clone));
-                } else {
-                    cmd.stdout(Stdio::null());
-                }
-                cmd.stderr(Stdio::from(file));
-            } else {
-                cmd.stdout(Stdio::null()).stderr(Stdio::null());
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(e) => {
-                    let msg = format!("Не удалось запустить winws.exe: {e}");
-                    self.note_error(msg.clone());
-                    return Err(msg);
-                }
-            };
-            let job = match win32::JobGuard::kill_on_close() {
-                Some(job) => {
-                    if job.assign(child.as_raw_handle() as isize) {
-                        Some(job)
-                    } else {
-                        eprintln!("[Zapret] Could not bind winws.exe to the parent job object");
-                        None
-                    }
-                }
-                None => None,
-            };
-
-            std::thread::sleep(Duration::from_millis(900));
-            match child.try_wait() {
-                Ok(None) => {}
-                other => {
-                    let code = match other {
-                        Ok(Some(status)) => status
-                            .code()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "неизвестен".into()),
-                        Ok(None) => "неизвестен".into(),
-                        Err(e) => format!("ошибка: {e}"),
-                    };
-                    let output = std::fs::read(&log_path)
-                        .ok()
-                        .map(|bytes| zapret_ctl::collect_winws_output(&bytes, b""))
-                        .unwrap_or_default();
-                    let detail = if output.is_empty() {
-                        "winws.exe ничего не вывел: чаще всего это отсутствующий bin\\WinDivert64.sys, нехватка прав или конфликт с другим DPI.".to_string()
-                    } else {
-                        format!("Вывод winws.exe: {output}")
-                    };
-                    let msg = format!(
-                        "Стратегия «{selected_name}» не запустилась: winws.exe завершился сразу после старта (код {code}). {detail}"
-                    );
-                    drop(job);
-                    self.note_error(msg.clone());
-                    return Err(msg);
-                }
-            }
+            let run = start_with_windivert(
+                || win32::service_state("WinDivert"),
+                || launch_winws(base_dir, &winws_exe, &parsed_args, &selected_name),
+                std::thread::sleep,
+            )
+            .inspect_err(|msg| self.note_error(msg.clone()))?;
 
             if settings.selected_strategy != selected_name {
                 settings.selected_strategy = selected_name.clone();
                 let _ = settings.save(base_dir);
             }
-            *self.inner.lock() = Some(RunningDpi {
-                child,
-                job,
-                strategy: selected_name.clone(),
-                args: parsed_args,
-                started_at: Instant::now(),
-            });
+            *self.inner.lock() = Some(run);
             *self.last_error.lock() = None;
             Ok(selected_name)
         }
@@ -1254,6 +1309,104 @@ pub fn local_api_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_waits_for_driver_removal_and_recovers_from_filter_race() {
+        let mut states = [Ok(Some(3)), Err(1072), Ok(None), Ok(Some(3)), Ok(Some(4))].into_iter();
+        let mut launches = 0;
+        let mut waits = Vec::new();
+        let result = start_with_windivert(
+            || states.next().unwrap(),
+            || {
+                launches += 1;
+                if launches == 1 {
+                    let retry = retry_windivert(
+                        Some(34),
+                        b"windivert: error opening filter: service disabled",
+                    );
+                    Err((retry, "driver".into()))
+                } else {
+                    Ok("ALT12")
+                }
+            },
+            |delay| waits.push(delay.as_millis()),
+        );
+        assert_eq!(result.unwrap(), "ALT12");
+        assert_eq!(waits, [100, 100, 250, 100]);
+    }
+
+    #[test]
+    fn driver_wait_and_filter_retries_are_bounded() {
+        let mut waited = Duration::ZERO;
+        let timeout = start_with_windivert::<()>(
+            || Ok(Some(3)),
+            || panic!("driver still stopping"),
+            |delay| waited += delay,
+        );
+        assert!(timeout.unwrap_err().contains("WinDivert"));
+        assert_eq!(waited, Duration::from_secs(10));
+
+        let mut attempts = 0;
+        let failed = start_with_windivert::<()>(
+            || Ok(None),
+            || {
+                attempts += 1;
+                Err((true, format!("failure {attempts}")))
+            },
+            |_| {},
+        );
+        assert_eq!(failed.unwrap_err(), "failure 4");
+    }
+
+    #[test]
+    fn unrelated_errors_are_reported_immediately() {
+        assert!(!retry_windivert(Some(34), b"invalid arguments"));
+        assert!(!retry_windivert(
+            Some(1),
+            b"windivert: error opening filter"
+        ));
+        let failed = start_with_windivert::<()>(
+            || Ok(Some(4)),
+            || Err((false, "bad strategy".into())),
+            |_| panic!("unexpected retry"),
+        );
+        assert_eq!(failed.unwrap_err(), "bad strategy");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_retries_filter_error_then_restarts_cleanly() {
+        // Exercise real process handles and log redirection without touching the live driver.
+        let dir = std::env::temp_dir().join(format!("ztb-restart-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let manager = DpiManager::new(&dir);
+        let mut first = true;
+        for strategy in ["ALT12", "ALT", "ALT"] {
+            let run = start_with_windivert(
+                || Ok(None),
+                || {
+                    if first {
+                        first = false;
+                        return launch_winws(
+                            &dir,
+                            &system.join("cmd.exe"),
+                            "/d /c echo windivert: error opening filter & exit /b 34",
+                            strategy,
+                        );
+                    }
+                    launch_winws(&dir, &system.join("ping.exe"), "-n 10 127.0.0.1", strategy)
+                },
+                std::thread::sleep,
+            )
+            .unwrap();
+            *manager.inner.lock() = Some(run);
+            assert_eq!(manager.status().strategy, strategy);
+            manager.stop();
+            assert!(!manager.status().active);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn free_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
