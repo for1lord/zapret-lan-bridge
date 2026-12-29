@@ -456,16 +456,29 @@
         }
 
         const stratSel = byId("zc-strategy");
+        const ytSel = byId("zc-youtube-strategy");
         stratSel.replaceChildren();
+        ytSel.replaceChildren();
+        const sameOpt = document.createElement("option");
+        sameOpt.value = "";
+        sameOpt.textContent = "Как основная стратегия";
+        ytSel.append(sameOpt);
         const chosen =
           data.settings.selected_strategy || data.active_strategy || "";
+        const chosenYt = data.settings.youtube_strategy || "";
         for (const name of data.strategies || []) {
           const opt = document.createElement("option");
           opt.value = name;
           opt.textContent = name;
           if (name === chosen) opt.selected = true;
           stratSel.append(opt);
+          const ytOpt = document.createElement("option");
+          ytOpt.value = name;
+          ytOpt.textContent = name;
+          if (name === chosenYt) ytOpt.selected = true;
+          ytSel.append(ytOpt);
         }
+        if (!chosenYt) sameOpt.selected = true;
 
         byId("zc-ipset-mode").value = data.settings.ipset_mode || "loaded";
         byId("zc-youtube-ws").checked = !!data.settings.youtube_ws_enabled;
@@ -534,6 +547,56 @@
     }
     void loadZapretConfig();
 
+    const videoButton = byId("zc-video-action");
+    const videoStatus = byId("zc-video-status");
+    const videoBar = byId("zc-video-progress");
+    let videoTimer;
+    let videoRunning = false;
+    async function syncVideo(action) {
+      clearTimeout(videoTimer);
+      videoButton.disabled = true;
+      try {
+        const result = await getJson("/api/zapret/youtube", action ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        } : undefined);
+        byId("zc-video").hidden = false;
+        if (result.ok === false) {
+          videoStatus.textContent = result.message;
+          if (!videoRunning) return;
+        } else {
+          const finished = videoRunning && !result.running;
+          videoRunning = result.running;
+          videoButton.textContent = videoRunning ? "Остановить подбор" : "Подобрать для YouTube";
+          videoBar.hidden = !videoRunning;
+          videoBar.max = result.total || 1;
+          videoBar.value = result.index;
+          const count = videoRunning && result.index ? result.index + " из " + result.total + " · " : "";
+          videoStatus.textContent = result.stopping ? "Останавливаем подбор…" : count + result.message;
+          for (const id of ["zc-strategy", "zc-youtube-strategy", "zc-btn-save-only", "zc-btn-apply", "zc-btn-stop"]) {
+            byId(id).disabled = videoRunning;
+          }
+          if (finished && result.winner) {
+            byId("zc-youtube-strategy").value =
+              result.winner === byId("zc-strategy").value ? "" : result.winner;
+          }
+          if (finished) {
+            const data = await getJson("/api/zapret/config");
+            renderServiceBadge(data.service_active, data.active_strategy, data.zapret_enabled);
+          }
+        }
+      } catch {
+        videoStatus.textContent = "Нет связи с панелью. Проверяем состояние…";
+        if (action) videoRunning = true;
+      } finally {
+        videoButton.disabled = false;
+        if (videoRunning) videoTimer = setTimeout(() => syncVideo(), 1200);
+      }
+    }
+    videoButton.addEventListener("click", () => syncVideo(videoRunning ? "stop" : "start"));
+    void syncVideo();
+
     byId("zc-preset-default").addEventListener("click", () => {
       byId("zc-game-tcp").value = "1024-65535";
       byId("zc-game-udp").value = "1024-65535";
@@ -562,6 +625,7 @@
             : null,
           settings: {
             selected_strategy: byId("zc-strategy").value,
+            youtube_strategy: byId("zc-youtube-strategy").value,
             ipset_mode: byId("zc-ipset-mode").value,
             youtube_ws_enabled: byId("zc-youtube-ws").checked,
             google_narrow_mode: byId("zc-google-narrow").checked,

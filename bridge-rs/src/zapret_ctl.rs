@@ -74,6 +74,8 @@ impl Default for IpsetMode {
 #[serde(default)]
 pub struct ZapretSettings {
     pub selected_strategy: String,
+    /// Optional preset whose Google/YouTube profile replaces the main preset's Google profile.
+    pub youtube_strategy: String,
     pub game_filter_mode: GameFilterMode,
     pub game_tcp_ports: String,
     pub game_udp_ports: String,
@@ -100,6 +102,7 @@ impl Default for ZapretSettings {
     fn default() -> Self {
         Self {
             selected_strategy: String::new(),
+            youtube_strategy: String::new(),
             game_filter_mode: GameFilterMode::All,
             game_tcp_ports: "1024-65535".to_string(),
             game_udp_ports: "1024-65535".to_string(),
@@ -292,12 +295,68 @@ pub fn build_strategy_args_with_settings(
     lists_dir: &Path,
     settings: &ZapretSettings,
 ) -> Option<String> {
+    let (ipset_override, google_override) = prepare_runtime_lists(base_dir, lists_dir, settings);
+    let mut collapsed = read_strategy_args(
+        bat_path,
+        bin_dir,
+        lists_dir,
+        settings,
+        &ipset_override,
+        &google_override,
+    )?;
+
+    let youtube = settings.youtube_strategy.trim();
+    if !youtube.is_empty() {
+        if let Some(youtube_bat) = find_strategy_bat(base_dir, youtube) {
+            if youtube_bat != bat_path {
+                if let Some(youtube_args) = read_strategy_args(
+                    &youtube_bat,
+                    bin_dir,
+                    lists_dir,
+                    settings,
+                    &ipset_override,
+                    &google_override,
+                ) {
+                    collapsed = merge_google_profiles(&collapsed, &youtube_args);
+                }
+            }
+        }
+    }
+
+    if settings.youtube_ws_enabled {
+        collapsed = inject_youtube_ws_flags(&collapsed);
+    }
+    if settings.hostlist_auto_enabled {
+        collapsed = inject_hostlist_auto_flags(&collapsed, lists_dir);
+    }
+
+    Some(collapsed)
+}
+
+fn find_strategy_bat(base_dir: &Path, query: &str) -> Option<PathBuf> {
+    let clean_low = query.trim().to_lowercase();
+    menu::discover_zapret_strategies(base_dir)
+        .into_iter()
+        .find(|(name, _)| {
+            let n = name.to_lowercase();
+            n == clean_low || n == format!("general ({clean_low})")
+        })
+        .map(|(_, path)| path)
+}
+
+fn read_strategy_args(
+    bat_path: &Path,
+    bin_dir: &Path,
+    lists_dir: &Path,
+    settings: &ZapretSettings,
+    ipset_override: &Path,
+    google_override: &Path,
+) -> Option<String> {
     let content = std::fs::read_to_string(bat_path).ok()?;
 
     let bin_str = format!("{}\\", bin_dir.to_string_lossy().trim_end_matches('\\'));
     let lists_str = format!("{}\\", lists_dir.to_string_lossy().trim_end_matches('\\'));
     let (game_tcp, game_udp) = settings.effective_game_ports();
-    let (ipset_override, google_override) = prepare_runtime_lists(base_dir, lists_dir, settings);
 
     let default_ipset_token = format!("{lists_str}ipset-all.txt");
     let default_google_token = format!("{lists_str}list-google.txt");
@@ -358,19 +417,52 @@ pub fn build_strategy_args_with_settings(
         .position(|w| w.eq_ignore_ascii_case(b"winws.exe"))?;
     let after = full_cmd[pos + "winws.exe".len()..].trim();
     let cleaned_after = after.trim_start_matches(|c| c == '"' || c == '\'').trim();
-    let mut collapsed = collapse_ws_preserve_quotes(cleaned_after);
+    let collapsed = collapse_ws_preserve_quotes(cleaned_after);
     if collapsed.is_empty() {
         return None;
     }
-
-    if settings.youtube_ws_enabled {
-        collapsed = inject_youtube_ws_flags(&collapsed);
-    }
-    if settings.hostlist_auto_enabled {
-        collapsed = inject_hostlist_auto_flags(&collapsed, lists_dir);
-    }
-
     Some(collapsed)
+}
+
+fn is_google_profile(segment: &str) -> bool {
+    segment.contains("list-google")
+}
+
+/// Replaces the main strategy's Google/YouTube profiles with profiles from another preset.
+///
+/// Profiles are first-match in `winws.exe`, so simply appending a whole second strategy would be
+/// shadowed. Taking only its Google profiles lets the main preset keep handling all other sites.
+fn merge_google_profiles(base: &str, youtube: &str) -> String {
+    let google: Vec<&str> = youtube
+        .split(" --new ")
+        .filter(|segment| is_google_profile(segment))
+        .collect();
+    if google.is_empty() {
+        return base.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut inserted = false;
+    for segment in base.split(" --new ") {
+        if is_google_profile(segment) {
+            if !inserted {
+                out.extend(google.iter().copied());
+                inserted = true;
+            }
+            continue;
+        }
+        if !inserted
+            && segment.contains("--filter-tcp=")
+            && (segment.contains("list-general") || segment.contains("ipset="))
+        {
+            out.extend(google.iter().copied());
+            inserted = true;
+        }
+        out.push(segment);
+    }
+    if !inserted {
+        out.extend(google);
+    }
+    out.join(" --new ")
 }
 
 /// Enables `winws.exe` auto hostlist detection (`--hostlist-auto`) for traffic from the gateway PC.
@@ -1470,7 +1562,7 @@ mod firewall_rule_tests {
         };
         assert!(!all.all_ok());
         assert!(!all.any_missing());
-        let text = all.describe("http://192.168.3.2:8080/proxy.pac");
+        let text = all.describe("http://192.168.1.2:8080/proxy.pac");
         assert!(text.contains("частной"), "unexpected: {text}");
         assert!(!text.contains("Нет правил"), "unexpected: {text}");
     }
@@ -1493,7 +1585,7 @@ mod firewall_rule_tests {
         assert!(!state.effective());
         let all = InboundRulesState { rules: vec![state] };
         assert!(all.any_missing());
-        assert!(all.describe("http://192.168.3.2:8080/proxy.pac").contains("Нет правил"));
+        assert!(all.describe("http://192.168.1.2:8080/proxy.pac").contains("Нет правил"));
     }
 }
 
@@ -1504,7 +1596,7 @@ mod apple_profile_tests {
     #[test]
     fn wifi_profile_is_installable_without_supervision() {
         let profile =
-            apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("Home"), None);
+            apple_wifi_proxy_profile("http://192.168.1.2:8080/proxy.pac", Some("Home"), None);
         // The global HTTP proxy payload is supervised-only: on a personal iPhone the install fails
         // with "profile can only be installed on a managed device".
         assert!(!profile.contains("com.apple.proxy.http.global"));
@@ -1513,7 +1605,7 @@ mod apple_profile_tests {
         assert!(profile.contains("<key>SSID_STR</key>"));
         assert!(profile.contains("<string>Home</string>"));
         assert!(profile.contains("<key>ProxyPACURL</key>"));
-        assert!(profile.contains("<string>http://192.168.3.2:8080/proxy.pac</string>"));
+        assert!(profile.contains("<string>http://192.168.1.2:8080/proxy.pac</string>"));
         assert!(profile.contains("<string>Any</string>"));
         // Balanced structure, otherwise iOS silently refuses the profile.
         assert_eq!(profile.matches("<dict>").count(), profile.matches("</dict>").count());
@@ -1526,7 +1618,7 @@ mod apple_profile_tests {
         // A blank name (or a missing one) must still produce a valid payload.
         for name in [None, Some(""), Some("   ")] {
             let profile =
-                apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", name, None);
+                apple_wifi_proxy_profile("http://192.168.1.2:8080/proxy.pac", name, None);
             let ssid = profile
                 .lines()
                 .skip_while(|line| !line.contains("SSID_STR"))
@@ -1541,7 +1633,7 @@ mod apple_profile_tests {
     #[test]
     fn wifi_profile_identity_is_stable() {
         // Reinstalling must update the existing profile instead of adding a second, conflicting one.
-        let pac = "http://192.168.3.2:8080/proxy.pac";
+        let pac = "http://192.168.1.2:8080/proxy.pac";
         let once = apple_wifi_proxy_profile(pac, Some("Home"), None);
         assert_eq!(once, apple_wifi_proxy_profile(pac, Some("Home"), None));
         let uuid_line = once
@@ -1555,18 +1647,18 @@ mod apple_profile_tests {
         // A moved gateway is a different profile.
         assert_ne!(
             once,
-            apple_wifi_proxy_profile("http://192.168.3.7:8080/proxy.pac", Some("Home"), None)
+            apple_wifi_proxy_profile("http://192.168.1.7:8080/proxy.pac", Some("Home"), None)
         );
     }
 
     #[test]
     fn wifi_profile_escapes_the_network_name() {
         let profile =
-            apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("A&B<c>"), Some("pw&1"));
+            apple_wifi_proxy_profile("http://192.168.1.2:8080/proxy.pac", Some("A&B<c>"), Some("pw&1"));
         assert!(profile.contains("<string>A&amp;B&lt;c&gt;</string>"));
         assert!(profile.contains("<string>pw&amp;1</string>"));
         // No password, no empty `<string></string>` that iOS could read as a network password.
-        let open = apple_wifi_proxy_profile("http://192.168.3.2:8080/proxy.pac", Some("Home"), None);
+        let open = apple_wifi_proxy_profile("http://192.168.1.2:8080/proxy.pac", Some("Home"), None);
         assert!(!open.contains("<key>Password</key>"));
     }
 }
@@ -1933,6 +2025,7 @@ mod tests {
     fn test_effective_game_ports_modes() {
         let mut s = ZapretSettings {
             selected_strategy: String::new(),
+            youtube_strategy: String::new(),
             game_filter_mode: GameFilterMode::All,
             game_tcp_ports: "1024-1934,1936-65535".into(),
             game_udp_ports: "1024-65535".into(),
@@ -2087,6 +2180,7 @@ mod tests {
 
         let settings = ZapretSettings {
             selected_strategy: "general (ALT14)".into(),
+            youtube_strategy: String::new(),
             game_filter_mode: GameFilterMode::Tcp,
             game_tcp_ports: "1024-1934,1936-65535".into(),
             game_udp_ports: "1024-65535".into(),
@@ -2155,11 +2249,62 @@ mod tests {
     }
 
     #[test]
+    fn test_youtube_strategy_replaces_only_google_profile() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ztb_hybrid_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin_dir = tmp.join("bin");
+        let lists_dir = tmp.join("lists");
+        let presets_dir = tmp.join("presets");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&lists_dir).unwrap();
+        std::fs::create_dir_all(&presets_dir).unwrap();
+
+        let main = presets_dir.join("general.bat");
+        std::fs::write(
+            &main,
+            "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443 ^\r\n\
+             --filter-udp=443 --hostlist=\"%LISTS%list-general.txt\" --dpi-desync=main-udp --new ^\r\n\
+             --filter-tcp=443 --hostlist=\"%LISTS%list-google.txt\" --dpi-desync=main-google --new ^\r\n\
+             --filter-tcp=80,443 --hostlist=\"%LISTS%list-general.txt\" --dpi-desync=main-general\r\n",
+        )
+        .unwrap();
+        let override_bat = presets_dir.join("general (ALT).bat");
+        std::fs::write(
+            &override_bat,
+            "@echo off\r\nstart \"zapret\" /min \"%BIN%winws.exe\" --wf-tcp=80,443 ^\r\n\
+             --filter-tcp=443 --hostlist=\"%LISTS%list-google.txt\" --dpi-desync=youtube-google --new ^\r\n\
+             --filter-tcp=80,443 --hostlist=\"%LISTS%list-general.txt\" --dpi-desync=youtube-general\r\n",
+        )
+        .unwrap();
+
+        let settings = ZapretSettings {
+            selected_strategy: "general".into(),
+            youtube_strategy: "general (ALT)".into(),
+            hostlist_auto_enabled: false,
+            ..ZapretSettings::default()
+        };
+        let args =
+            build_strategy_args_with_settings(&tmp, &main, &bin_dir, &lists_dir, &settings).unwrap();
+        assert!(args.contains("--dpi-desync=youtube-google"), "{args}");
+        assert!(args.contains("--dpi-desync=main-general"), "{args}");
+        assert!(!args.contains("main-google"), "{args}");
+        assert!(!args.contains("youtube-general"), "{args}");
+        assert!(args.contains("--dpi-desync=main-udp"), "{args}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_hostlist_auto_defaults_to_enabled_for_partial_settings_json() {
         // `zapret_settings.json` written by older builds has no `hostlist_auto_enabled` key.
         let raw = r#"{"selected_strategy":"general (ALT14)","game_filter_mode":"all","game_tcp_ports":"1024-65535","game_udp_ports":"1024-65535","ipset_mode":"loaded","youtube_ws_enabled":false,"google_narrow_mode":false}"#;
         let parsed: ZapretSettings = serde_json::from_str(raw).unwrap();
         assert!(parsed.hostlist_auto_enabled);
+        assert!(parsed.youtube_strategy.is_empty());
         assert!(ZapretSettings::default().hostlist_auto_enabled);
         // An explicit opt-out must survive the round-trip.
         let off: ZapretSettings =

@@ -541,6 +541,10 @@ impl DpiManager {
     /// independent Windows service: stops and deletes the legacy `zapret` service
     /// when it belongs to this installation, then launches the DPI engine directly.
     pub fn apply(&self) -> Result<String, String> {
+        self.apply_profile(None)
+    }
+
+    pub(crate) fn apply_profile(&self, trial: Option<&str>) -> Result<String, String> {
         #[cfg(not(windows))]
         {
             let msg = "Движок Zapret доступен только в ОС Windows.".to_string();
@@ -569,6 +573,9 @@ impl DpiManager {
                 return Err(msg);
             }
             let mut settings = zapret_ctl::ZapretSettings::load(base_dir);
+            if let Some(name) = trial {
+                settings.youtube_strategy = name.into();
+            }
             let query = if settings.selected_strategy.trim().is_empty() {
                 strategies[0].0.clone()
             } else {
@@ -643,7 +650,7 @@ impl DpiManager {
             )
             .inspect_err(|msg| self.note_error(msg.clone()))?;
 
-            if settings.selected_strategy != selected_name {
+            if trial.is_none() && settings.selected_strategy != selected_name {
                 settings.selected_strategy = selected_name.clone();
                 let _ = settings.save(base_dir);
             }
@@ -761,7 +768,8 @@ fn cleanup_stale_winws(base_dir: &Path) {
 pub struct Runtime {
     pub config: RuntimeConfig,
     settings: RwLock<BridgeSettings>,
-    dpi: Arc<DpiManager>,
+    pub(crate) dpi: Arc<DpiManager>,
+    pub(crate) youtube: crate::youtube::Picker,
     router: Arc<SmartRouter>,
     metrics: Arc<ProxyMetrics>,
     tg_secret: [u8; 16],
@@ -804,6 +812,9 @@ pub fn restart_active_dpi_if_running() -> bool {
     if !runtime.is_enabled(ComponentId::Zapret) || !runtime.dpi.status().active {
         return false;
     }
+    let Ok(_guard) = runtime.youtube.reserve() else {
+        return false;
+    };
     match runtime.dpi.apply() {
         Ok(_) => true,
         Err(error) => {
@@ -828,6 +839,7 @@ impl Runtime {
         let switches = ProxySwitches::new(settings.http_enabled, settings.socks5_enabled);
         let runtime = Arc::new(Self {
             dpi: Arc::new(DpiManager::new(&config.base_dir)),
+            youtube: Default::default(),
             settings: RwLock::new(settings.clone()),
             http_enabled: AtomicBool::new(settings.http_enabled),
             socks5_enabled: AtomicBool::new(settings.socks5_enabled),
@@ -1004,6 +1016,11 @@ impl Runtime {
         id: ComponentId,
         enabled: bool,
     ) -> Result<String, String> {
+        let _guard = if id == ComponentId::Zapret {
+            Some(self.youtube.reserve()?)
+        } else {
+            None
+        };
         let old_settings = self.settings.read().clone();
         let currently_enabled = match id {
             ComponentId::Zapret => old_settings.zapret_enabled,
@@ -1243,6 +1260,7 @@ impl Runtime {
     }
 
     pub async fn shutdown(&self) {
+        self.youtube.stop_and_wait().await;
         Self::stop_listener(&self.socks5_listener).await;
         Self::stop_listener(&self.telegram_listener).await;
         self.socks5_active.store(false, Ordering::Relaxed);

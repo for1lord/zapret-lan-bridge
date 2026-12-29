@@ -484,6 +484,10 @@ pub fn create_web_router_with_router(
             axum::routing::post(zapret_fakes_post_handler),
         )
         .route(
+            "/api/zapret/youtube",
+            get(youtube_status).post(youtube_action),
+        )
+        .route(
             "/api/zapret/probe",
             axum::routing::post(zapret_probe_post_handler),
         )
@@ -1142,6 +1146,10 @@ async fn zapret_config_post_handler(
             .into_response();
     }
 
+    let reservation = match reserve_zapret(&state) {
+        Ok(guard) => guard,
+        Err(response) => return response.into_response(),
+    };
     let base_dir = state.config.base_dir.clone();
     let apply_service = payload.apply_service;
     let proxy_port = state.config.proxy_port;
@@ -1150,6 +1158,7 @@ async fn zapret_config_post_handler(
     let settings = payload.settings;
 
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let _guard = reservation;
         settings.save(&base_dir)?;
         // Applied immediately: the checkbox must take effect without restarting the bridge.
         crate::metrics::set_domain_tracking(settings.domain_tracking_enabled);
@@ -1250,9 +1259,14 @@ async fn zapret_fakes_post_handler(
             .into_response();
     }
 
+    let reservation = match reserve_zapret(&state) {
+        Ok(guard) => guard,
+        Err(response) => return response.into_response(),
+    };
     let base_dir = state.config.base_dir.clone();
     let runtime = state.config.runtime.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<(crate::zapret_ctl::ActiveFakesStatus, String), String> {
+        let _guard = reservation;
         let fakes = crate::zapret_ctl::update_active_fakes(
             &base_dir,
             payload.discord_udp.as_deref(),
@@ -1311,6 +1325,77 @@ async fn zapret_fakes_post_handler(
     }
 }
 
+fn reserve_zapret(
+    state: &WebState,
+) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, (StatusCode, Json<SimpleActionResponse>)> {
+    state
+        .config
+        .runtime
+        .as_ref()
+        .map(|rt| rt.youtube.reserve())
+        .transpose()
+        .map_err(|message| {
+            (
+                StatusCode::CONFLICT,
+                Json(SimpleActionResponse { ok: false, message }),
+            )
+        })
+}
+
+async fn youtube_status(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(rt) = &state.config.runtime else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    Json(rt.youtube.status()).into_response()
+}
+
+#[derive(Deserialize)]
+struct YoutubeAction {
+    action: String,
+}
+
+async fn youtube_action(
+    State(state): State<Arc<WebState>>,
+    peer: Option<Extension<WebPeer>>,
+    headers: HeaderMap,
+    Json(request): Json<YoutubeAction>,
+) -> Response {
+    let fail = |code: StatusCode, message: &str| {
+        (
+            code,
+            Json(SimpleActionResponse {
+                ok: false,
+                message: message.into(),
+            }),
+        )
+            .into_response()
+    };
+    if !is_local_admin_request(peer, &headers, &state.config.default_ip, true) {
+        return fail(StatusCode::FORBIDDEN, "Подбор доступен на ПК со шлюзом.");
+    }
+    let Some(rt) = &state.config.runtime else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "Шлюз не запущен.");
+    };
+    match request.action.as_str() {
+        "start" => match crate::youtube::Picker::start(rt.clone()) {
+            Ok(progress) => Json(progress).into_response(),
+            Err(message) => fail(StatusCode::CONFLICT, &message),
+        },
+        "stop" => {
+            rt.youtube.stop();
+            Json(rt.youtube.status()).into_response()
+        }
+        _ => fail(StatusCode::BAD_REQUEST, "Неизвестное действие."),
+    }
+}
+
 async fn zapret_probe_post_handler(
     State(state): State<Arc<WebState>>,
     peer: Option<Extension<WebPeer>>,
@@ -1358,10 +1443,15 @@ async fn zapret_tools_post_handler(
             .into_response();
     }
 
+    let reservation = match reserve_zapret(&state) {
+        Ok(guard) => guard,
+        Err(response) => return response.into_response(),
+    };
     let base_dir = state.config.base_dir.clone();
     let runtime = state.config.runtime.clone();
     let action = payload.action.trim().to_ascii_lowercase();
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let _guard = reservation;
         match action.as_str() {
             "update_hosts" => {
                 let n = crate::zapret_ctl::apply_windows_hosts_update()?;
@@ -2508,7 +2598,7 @@ mod tests {
             .header("content-type", "application/json")
             .extension(WebPeer("192.168.1.2:55002".parse().unwrap()))
             .body(Body::from(
-                r#"{"apply_service":false,"settings":{"selected_strategy":"general (ALT14)","game_filter_mode":"tcp","game_tcp_ports":"1024-1934,1936-65535","game_udp_ports":"1024-65535","ipset_mode":"any","youtube_ws_enabled":true,"google_narrow_mode":true}}"#,
+                r#"{"apply_service":false,"settings":{"selected_strategy":"general (ALT14)","youtube_strategy":"general (ALT)","game_filter_mode":"tcp","game_tcp_ports":"1024-1934,1936-65535","game_udp_ports":"1024-65535","ipset_mode":"any","youtube_ws_enabled":true,"google_narrow_mode":true}}"#,
             ))
             .unwrap();
         let save_resp = app.clone().oneshot(post_save).await.unwrap();
@@ -2516,6 +2606,7 @@ mod tests {
 
         let loaded = crate::zapret_ctl::ZapretSettings::load(&dir);
         assert_eq!(loaded.selected_strategy, "general (ALT14)");
+        assert_eq!(loaded.youtube_strategy, "general (ALT)");
         assert!(loaded.youtube_ws_enabled);
         assert!(loaded.google_narrow_mode);
         assert_eq!(loaded.game_tcp_ports, "1024-1934,1936-65535");
@@ -2629,6 +2720,50 @@ mod tests {
                 .body(body.map(|value| Body::from(value.to_string())).unwrap_or_else(Body::empty))
                 .unwrap()
         };
+
+        let url = "/api/zapret/youtube";
+        let status = app.clone().oneshot(local("GET", url, None)).await.unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+        let body = to_bytes(status.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["running"],
+            false
+        );
+        let start = || local("POST", url, Some(r#"{"action":"start"}"#));
+        let mut remote = start();
+        remote
+            .extensions_mut()
+            .insert(WebPeer("192.168.1.50:56001".parse().unwrap()));
+        assert_eq!(
+            app.clone().oneshot(remote).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut cross = start();
+        cross
+            .headers_mut()
+            .insert("origin", "https://example.org".parse().unwrap());
+        assert_eq!(
+            app.clone().oneshot(cross).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone().oneshot(start()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let guard = runtime.youtube.reserve().unwrap();
+        let change = local(
+            "POST",
+            "/api/components",
+            Some(r#"{"id":"zapret","enabled":true}"#),
+        );
+        assert!(!app
+            .clone()
+            .oneshot(change)
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        drop(guard);
 
         let get = app
             .clone()

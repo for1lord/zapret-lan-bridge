@@ -21,6 +21,16 @@
         <label class="zc-label">Стратегия
           <select id="zc-strategy"></select>
         </label>
+        <label class="zc-label">Стратегия для YouTube и Google
+          <select id="zc-youtube-strategy"></select>
+        </label>
+        <p class="zc-hint">Профиль Google/YouTube может работать одновременно с основной стратегией для остальных сайтов.</p>
+        <div class="zc-video" id="zc-video" hidden>
+          <button type="button" class="button secondary zc-mini" id="zc-video-action">Подобрать для YouTube</button>
+          <p class="zc-hint">Дважды проверим страницу YouTube и видеосервер и сохраним стратегию только для YouTube. Основная стратегия для сайтов не изменится. При переключении возможны паузы связи.</p>
+          <progress id="zc-video-progress" hidden aria-label="Проверено стратегий"></progress>
+          <p class="zc-hint" id="zc-video-status" role="status"></p>
+        </div>
         <label class="zc-label">Фильтр IPSet
           <select id="zc-ipset-mode">
             <option value="loaded">Только подсети из списка IPSet</option>

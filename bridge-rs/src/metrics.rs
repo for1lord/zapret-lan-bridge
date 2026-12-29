@@ -354,7 +354,7 @@ mod peer_log_tests {
     fn records_per_client_and_host_without_growing_without_bound() {
         set_domain_tracking(true);
         let log = PeerLog::default();
-        let phone: IpAddr = "192.168.3.7".parse().unwrap();
+        let phone: IpAddr = "192.168.1.7".parse().unwrap();
         let pc: IpAddr = "127.0.0.1".parse().unwrap();
         log.record(phone, "Example-Site.COM", false);
         log.record(phone, "example-site.com", true);
@@ -363,7 +363,7 @@ mod peer_log_tests {
         let snapshot = log.snapshot();
         let phone_entry = snapshot
             .iter()
-            .find(|entry| entry.client == "192.168.3.7")
+            .find(|entry| entry.client == "192.168.1.7")
             .expect("phone request recorded");
         // Same host case-insensitively, and routing follows the latest decision.
         assert_eq!(phone_entry.host, "example-site.com");
@@ -381,7 +381,7 @@ mod peer_log_tests {
     fn capacity_is_enforced() {
         set_domain_tracking(true);
         let log = PeerLog::default();
-        let phone: IpAddr = "192.168.3.7".parse().unwrap();
+        let phone: IpAddr = "192.168.1.7".parse().unwrap();
         for i in 0..(PEER_LOG_CAPACITY + 50) {
             log.record(phone, &format!("host{i}.example"), true);
         }
@@ -399,25 +399,25 @@ mod tracking_switch_tests {
         set_domain_tracking(false);
         assert!(!domain_tracking_enabled());
         let log = PeerLog::default();
-        log.record("192.168.3.7".parse().unwrap(), "example.com", true);
-        log.record_finished("192.168.3.7".parse().unwrap(), "example.com", 100, 200);
+        log.record("192.168.1.7".parse().unwrap(), "example.com", true);
+        log.record_finished("192.168.1.7".parse().unwrap(), "example.com", 100, 200);
         assert!(log.snapshot().is_empty());
 
         set_domain_tracking(true);
         assert!(domain_tracking_enabled());
-        log.record("192.168.3.7".parse().unwrap(), "example.com", true);
-        log.record_finished("192.168.3.7".parse().unwrap(), "example.com", 100, 200);
+        log.record("192.168.1.7".parse().unwrap(), "example.com", true);
+        log.record_finished("192.168.1.7".parse().unwrap(), "example.com", 100, 200);
         let snapshot = log.snapshot();
         assert_eq!(snapshot.len(), 1);
         assert_eq!(snapshot[0].bytes_up, 100);
         assert_eq!(snapshot[0].bytes_down, 200);
         // An existing entry keeps the last answer the gateway gave for it.
-        log.record_reply("192.168.3.7".parse().unwrap(), "example.com", "tunnel");
+        log.record_reply("192.168.1.7".parse().unwrap(), "example.com", "tunnel");
         assert_eq!(log.snapshot()[0].reply, "tunnel");
-        log.record_reply("192.168.3.7".parse().unwrap(), "example.com", "blocked");
+        log.record_reply("192.168.1.7".parse().unwrap(), "example.com", "blocked");
         assert_eq!(log.snapshot()[0].reply, "blocked");
         // A reply for an unknown host invents nothing.
-        log.record_reply("192.168.3.7".parse().unwrap(), "nope.example", "tunnel");
+        log.record_reply("192.168.1.7".parse().unwrap(), "nope.example", "tunnel");
         assert_eq!(log.snapshot().len(), 1);
         assert_eq!(snapshot[0].active, 0);
         set_domain_tracking(false);

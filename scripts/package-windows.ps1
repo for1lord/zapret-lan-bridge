@@ -59,8 +59,8 @@ try {
     if (!(Test-Path -LiteralPath $bin)) { New-Item -ItemType Directory -Path $bin | Out-Null }
     # The unified process no longer ships external proxy helpers: Telegram runs in-process.
     Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Where-Object {
-        $_.Name -in @('ZapretTVBridge.exe', 'ZapretTVBridge_old.exe', 'tg_secret.txt', 'TELEGRAM_CONNECT_INFO.txt', 'routing_rules.bin', 'bridge_settings.json', 'winws.log', 'tgwsproxy.exe', 'tun2socks.exe') -or
-        $_.Extension -in @('.pid', '.ip', '.log') -or $_.Name -like '*.log.old'
+        $_.Name -in @('ZapretTVBridge.exe', 'ZapretTVBridge_old.exe', 'tg_secret.txt', 'TELEGRAM_CONNECT_INFO.txt', 'routing_rules.bin', 'bridge_settings.json', 'zapret_settings.json', 'winws.log', 'tgwsproxy.exe', 'tun2socks.exe') -or
+        $_.Extension -in @('.pid', '.ip', '.log', '.dat') -or $_.Name -like '*.log.old'
     } | Remove-Item -Force
     if (Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'tgwsproxy.exe') {
         throw 'External tgwsproxy.exe must not be present in the unified distribution'

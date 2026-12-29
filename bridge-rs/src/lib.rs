@@ -14,4 +14,5 @@ pub mod system_proxy;
 pub mod updater;
 pub mod web;
 pub mod win32;
+mod youtube;
 pub mod zapret_ctl;

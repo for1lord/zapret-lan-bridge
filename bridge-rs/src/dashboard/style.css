@@ -1126,6 +1126,25 @@ main {
   margin-top: 2px;
   accent-color: var(--accent-primary);
 }
+.zc-video {
+  padding: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+.zc-video > * + * {
+  margin-top: 7px;
+}
+.zc-video progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent-primary);
+}
+#zc-video-status {
+  color: var(--text-primary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .zc-hint {
   margin: 0;
   font-size: 11px;
