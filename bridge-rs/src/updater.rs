@@ -649,6 +649,7 @@ fn preserve_user_state_in_stage(base_dir: &Path, stage_root: &Path) {
     // installed one, so a missing flag would silently disable the PC proxy after upgrading.
     for fname in [
         crate::system_proxy::FLAG_FILE,
+        crate::system_proxy::SUSPENDED_FILE,
         crate::zapret_ctl::RUNTIME_IPSET_FILENAME,
         crate::zapret_ctl::RUNTIME_GOOGLE_NARROW_FILENAME,
         crate::runtime::BRIDGE_SETTINGS_FILENAME,

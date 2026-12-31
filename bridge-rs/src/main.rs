@@ -308,10 +308,9 @@ impl Drop for PidCleanup {
     fn drop(&mut self) {
         // The PAC we may have installed points at a listener that is going away. Leaving it in
         // place makes every browser request on the PC hang until the proxy times out, which users
-        // read as "the internet broke". Clearing it degrades to a direct connection instead.
-        if zapret_tv_bridge_rs::system_proxy::is_enabled(&self.base_dir) {
-            zapret_tv_bridge_rs::win32::clear_system_proxy();
-        }
+        // read as "the internet broke". Clearing it degrades to a direct connection instead;
+        // the suspended marker lets the next start restore the user's opt-in.
+        zapret_tv_bridge_rs::system_proxy::suspend(&self.base_dir);
         let _ = std::fs::remove_file(&self.ip_file);
         let _ = std::fs::remove_file(&self.pid_file);
     }
@@ -434,8 +433,9 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         ),
     );
 
-    // Re-apply the opt-in PC PAC proxy. `restore_network_defaults.bat`, group policies and
-    // third-party cleaners reset `AutoConfigURL`, and the proxy port can change between runs.
+    // Restore the opt-in PC PAC proxy after our own stop/start or a port change. If Windows has
+    // no PAC because the user switched the script off, sync_on_start drops the stale flag
+    // instead of re-enabling it behind the user's back.
     if !runtime_config.isolated {
         zapret_tv_bridge_rs::system_proxy::sync_on_start(&base_dir, http_addr.port());
     }
@@ -472,13 +472,14 @@ async fn async_main(base_dir: PathBuf, is_daemon: bool) -> Result<(), Box<dyn st
         }
     });
 
-    // Start the rest of the components inside this process according to bridge_settings.json.
-    // PID/IP are published afterwards, so `--start` only reports readiness once startup had its
-    // chance to bring up SOCKS5, Telegram and the managed Zapret child.
-    runtime.start_enabled().await;
-
+    // Publish PID/IP as soon as the listener is up. Cold-boot startup of Zapret/WinDivert can
+    // take longer than the old `--start` wait, and a timeout used to kill a healthy daemon.
+    // Components continue starting inside this process and report status through the panel.
     std::fs::write(&ip_file, format!("{}:{}", default_ip, http_addr.port()))?;
     std::fs::write(&pid_file, std::process::id().to_string())?;
+
+    // Start the rest of the components inside this process according to bridge_settings.json.
+    runtime.start_enabled().await;
 
     if !is_daemon {
         let components = runtime.component_statuses();

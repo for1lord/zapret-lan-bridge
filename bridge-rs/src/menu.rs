@@ -900,15 +900,26 @@ pub fn cmd_install_all(base_dir: &Path, chosen_strategy: Option<&str>) -> bool {
         return false;
     }
     let (bridge_running, _) = is_bridge_running(base_dir);
-    let zapret_active = local_components_json(base_dir)
-        .and_then(|json| {
-            json["components"]
-                .as_array()?
-                .iter()
-                .find(|item| item["id"] == "zapret")
-                .map(|item| item["active"].as_bool().unwrap_or(false))
-        })
-        .unwrap_or(false);
+    let mut zapret_active = false;
+    if bridge_running {
+        // PID is published before components finish starting; wait for Zapret instead of
+        // declaring a healthy installation broken on the first poll.
+        for _ in 0..75 {
+            zapret_active = local_components_json(base_dir)
+                .and_then(|json| {
+                    json["components"]
+                        .as_array()?
+                        .iter()
+                        .find(|item| item["id"] == "zapret")
+                        .map(|item| item["active"].as_bool().unwrap_or(false))
+                })
+                .unwrap_or(false);
+            if zapret_active {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
     if bridge_running && zapret_active {
         println!(
             "[+] Единый процесс шлюза и движок Zapret запущены, входящие правила добавлены."
@@ -1276,7 +1287,9 @@ pub fn cmd_start(base_dir: &Path) -> bool {
     };
     let pid_file = base_dir.join("tv_proxy.pid");
     let child_pid = child.id();
-    for _ in 0..50 {
+    // Cold boot can spend tens of seconds in Defender/WinDivert/router init before the listener
+    // is bound. Give it a realistic budget instead of killing the daemon after 10 seconds.
+    for _ in 0..300 {
         match child.try_wait() {
             Ok(Some(status)) => {
                 eprintln!("[!] Шлюз завершился до запуска: {status}. См. tv_proxy.log.");
@@ -1363,11 +1376,9 @@ pub fn cmd_stop(base_dir: &Path) -> bool {
     if !bridge_stopped {
         return false;
     }
-    // A stopped bridge cannot serve `proxy.pac`, so leaving the PC pointed at it would look like
-    // "the internet broke". Clearing the PAC keeps the stop reversible and offline-safe.
-    if crate::system_proxy::is_enabled(base_dir) {
-        let _ = win32::clear_system_proxy();
-    }
+    // The bridge clears the PC PAC whenever it stops, so keep the opt-in flag and mark the removal
+    // as ours; otherwise the next start would treat a stopped bridge like a user-disabled PAC.
+    crate::system_proxy::suspend(base_dir);
     let tg_stopped = stop_tg_processes(base_dir);
     // Closing the bridge process kills its Job Object child; this fallback also cleans up
     // a stale winws.exe from an older build or a crashed bridge in this installation folder.
@@ -1760,9 +1771,8 @@ pub fn cmd_set_pc_proxy(base_dir: &Path, enabled: bool) -> bool {
 /// Same as [`cmd_fix_proxy`], with an explicit installation directory.
 pub fn cmd_fix_proxy_at(base_dir: &Path) {
     // Clears the opt-in PC PAC switch too, so the daemon cannot re-apply it on the next start.
-    if crate::system_proxy::is_enabled(base_dir) {
-        let _ = std::fs::remove_file(base_dir.join(crate::system_proxy::FLAG_FILE));
-    }
+    let _ = std::fs::remove_file(base_dir.join(crate::system_proxy::FLAG_FILE));
+    let _ = std::fs::remove_file(base_dir.join(crate::system_proxy::SUSPENDED_FILE));
     #[cfg(windows)]
     {
         win32::clear_system_proxy();
